@@ -31,6 +31,7 @@ use crate::vocabulary::{
 };
 
 mod admin_routes;
+mod diarize_routes;
 mod job_routes;
 
 const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
@@ -48,6 +49,7 @@ pub struct AppState {
     pub engine: Arc<dyn Transcriber>,
     pub vocabulary: Arc<VocabularyStore>,
     pub jobs: Arc<JobManager>,
+    pub diarizer: Arc<crate::diarize::Diarizer>,
     uploads: Arc<tokio::sync::Semaphore>,
     admin: Arc<admin_routes::ModelLocks>,
 }
@@ -63,9 +65,14 @@ impl AppState {
         let uploads = Arc::new(tokio::sync::Semaphore::new(
             config.server.max_concurrent_uploads,
         ));
+        let diarizer = Arc::new(crate::diarize::Diarizer::new(
+            config.clone(),
+            registry.clone(),
+        ));
         AppState {
             config,
             registry,
+            diarizer,
             engine,
             vocabulary,
             jobs,
@@ -193,6 +200,19 @@ pub fn router(state: AppState) -> Router {
             get(job_routes::get_job).delete(job_routes::remove),
         )
         .route("/hark/v1/jobs/{id}/result", get(job_routes::result))
+        .route("/hark/v1/diarize/sessions", post(diarize_routes::open))
+        .route(
+            "/hark/v1/diarize/sessions/{id}/audio",
+            post(diarize_routes::audio),
+        )
+        .route(
+            "/hark/v1/diarize/sessions/{id}",
+            axum::routing::patch(diarize_routes::patch).delete(diarize_routes::close),
+        )
+        .route(
+            "/hark/v1/embed",
+            post(diarize_routes::embed).layer(DefaultBodyLimit::max(limit)),
+        )
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(guard_state(&state), guard))
         .with_state(state)
@@ -323,6 +343,7 @@ async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (queued, running) = state.jobs.counts();
     v["jobs"] = json!({"queued": queued, "running": running});
     v["default_model"] = json!(default_model_id(&state));
+    v["diarization"] = state.diarizer.status_json();
     Json(v)
 }
 

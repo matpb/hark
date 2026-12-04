@@ -8,6 +8,7 @@ use crate::config::{Config, expand_tilde};
 pub enum ModelKind {
     Transcription,
     Vad,
+    Diarization,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub struct CatalogEntry {
     /// Exact file size in bytes, from the Hugging Face LFS metadata.
     pub size: u64,
     pub kind: ModelKind,
+    /// Full download URL when the file does not live under the kind's default base.
+    pub url: Option<&'static str>,
 }
 
 pub const HF_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
@@ -25,9 +28,13 @@ pub const HF_VAD_BASE: &str = "https://huggingface.co/ggml-org/whisper-vad/resol
 
 impl CatalogEntry {
     pub fn url(&self) -> String {
+        if let Some(url) = self.url {
+            return url.to_string();
+        }
         let base = match self.kind {
             ModelKind::Transcription => HF_BASE,
             ModelKind::Vad => HF_VAD_BASE,
+            ModelKind::Diarization => unreachable!("diarization entries carry a full url"),
         };
         format!("{base}/{}", self.file)
     }
@@ -40,6 +47,7 @@ const fn tr(id: &'static str, file: &'static str, sha256: &'static str, size: u6
         sha256,
         size,
         kind: ModelKind::Transcription,
+        url: None,
     }
 }
 
@@ -224,6 +232,27 @@ pub static CATALOG: &[CatalogEntry] = &[
         sha256: "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
         size: 885_098,
         kind: ModelKind::Vad,
+        url: None,
+    },
+    CatalogEntry {
+        id: "nemotron3-diar",
+        file: "Nemotron-3-Diarization.q8_0.gguf",
+        sha256: "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1",
+        size: 107_012_128,
+        kind: ModelKind::Diarization,
+        url: Some(
+            "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/main/Nemotron-3-Diarization.q8_0.gguf",
+        ),
+    },
+    CatalogEntry {
+        id: "titanet-large-192",
+        file: "nemo_en_titanet_large.onnx",
+        sha256: "d51abcf31717ef28162f26acb9d44dd4127c3d44c9b8624f699f3425daca8e77",
+        size: 101_405_493,
+        kind: ModelKind::Diarization,
+        url: Some(
+            "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/nemo_en_titanet_large.onnx",
+        ),
     },
 ];
 
@@ -432,7 +461,9 @@ mod tests {
         let mut ids = std::collections::BTreeSet::new();
         for e in CATALOG {
             assert!(ids.insert(e.id), "duplicate id {}", e.id);
-            assert_eq!(e.file, format!("ggml-{}.bin", e.id), "{}", e.id);
+            if e.kind != ModelKind::Diarization {
+                assert_eq!(e.file, format!("ggml-{}.bin", e.id), "{}", e.id);
+            }
             assert!(e.size > 100_000, "{}", e.id);
             assert!(
                 !e.id.contains(['/', '\\', '\0']) && !e.id.contains(".."),
@@ -457,6 +488,30 @@ mod tests {
     }
 
     #[test]
+    fn diarization_entries_are_pinned_and_kept_out_of_transcription() {
+        let diar = catalog_entry("nemotron3-diar").unwrap();
+        assert_eq!(diar.kind, ModelKind::Diarization);
+        assert_eq!(diar.size, 107_012_128);
+        assert_eq!(
+            diar.url(),
+            "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/main/Nemotron-3-Diarization.q8_0.gguf"
+        );
+        let voice = catalog_entry("titanet-large-192").unwrap();
+        assert_eq!(voice.size, 101_405_493);
+        assert_eq!(
+            voice.url(),
+            "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/nemo_en_titanet_large.onnx"
+        );
+        let r = Registry::new(Vec::new(), BTreeMap::new());
+        assert!(r.resolve("nemotron3-diar").is_err());
+        assert!(r.resolve_pullable("titanet-large-192").is_ok());
+        assert!(r.list().iter().all(|m| !m.id.contains("diar")));
+        for e in [diar, voice] {
+            assert!(crate::pull::url_allowed(&e.url(), false), "{}", e.id);
+        }
+    }
+
+    #[test]
     fn quantized_ids_map_to_their_base_model() {
         assert_eq!(base_model_id("large-v3-turbo-q5_0"), "large-v3-turbo");
         assert_eq!(base_model_id("medium.en-q8_0"), "medium.en");
@@ -464,7 +519,7 @@ mod tests {
         assert_eq!(base_model_id("large-v3"), "large-v3");
         for e in CATALOG {
             assert!(
-                e.kind == ModelKind::Vad || catalog_entry(base_model_id(e.id)).is_some(),
+                e.kind != ModelKind::Transcription || catalog_entry(base_model_id(e.id)).is_some(),
                 "{} has no base model in the catalog",
                 e.id
             );

@@ -26,6 +26,7 @@ pub struct Config {
     pub aliases: BTreeMap<String, String>,
     pub vad: VadConfig,
     pub jobs: JobsConfig,
+    pub diarization: DiarizationConfig,
     pub vocabulary: BTreeMap<String, VocabularyProfile>,
 }
 
@@ -166,6 +167,35 @@ impl Default for VadConfig {
         Self {
             enabled: true,
             model: "ggml-silero-v5.1.2.bin".into(),
+        }
+    }
+}
+
+/// Optional speaker diarization through the external `speaker-helper` program; off by default (about 1 GB of VRAM).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiarizationConfig {
+    pub enabled: bool,
+    pub helper: String,
+    /// Catalog id of the diarization model.
+    pub model: String,
+    /// Catalog id of the voiceprint model.
+    pub voiceprint_model: String,
+    /// `auto` (hark's own GPU by description), `cpu`, or an exact device description.
+    pub device: String,
+    /// Seconds without audio after which the helper closes a session.
+    pub lease_secs: u64,
+}
+
+impl Default for DiarizationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            helper: "~/.local/lib/speaker-helper/speaker-helper".into(),
+            model: "nemotron3-diar".into(),
+            voiceprint_model: "titanet-large-192".into(),
+            device: "auto".into(),
+            lease_secs: 30,
         }
     }
 }
@@ -481,6 +511,18 @@ mod tests {
     fn example_config_equals_the_defaults() {
         let c = Config::from_toml(include_str!("../scripts/config.example.toml")).unwrap();
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn diarization_is_off_by_default_and_keys_are_optional() {
+        let d = Config::from_toml("").unwrap().diarization;
+        assert!(!d.enabled);
+        assert_eq!(d.model, "nemotron3-diar");
+        assert_eq!(d.voiceprint_model, "titanet-large-192");
+        assert_eq!((d.device.as_str(), d.lease_secs), ("auto", 30));
+        let c = Config::from_toml("[diarization]\nenabled = true\nlease_secs = 5").unwrap();
+        assert!(c.diarization.enabled && c.diarization.lease_secs == 5);
+        assert!(Config::from_toml("[diarization]\nbogus = 1").is_err());
     }
 
     #[test]

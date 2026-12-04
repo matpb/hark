@@ -99,7 +99,7 @@ pub(super) async fn catalog(State(state): State<AppState>) -> Json<Value> {
                 "file": e.file,
                 "size_bytes": e.size,
                 "sha256": e.sha256,
-                "kind": match e.kind { ModelKind::Transcription => "transcription", ModelKind::Vad => "vad" },
+                "kind": match e.kind { ModelKind::Transcription => "transcription", ModelKind::Vad => "vad", ModelKind::Diarization => "diarization" },
                 "installed": located.is_some(),
                 "location": match &located {
                     None => Value::Null,

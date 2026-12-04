@@ -33,6 +33,9 @@ enum Command {
         /// Append logs to this file; overrides `server.log_file`.
         #[arg(long)]
         log_file: Option<PathBuf>,
+        /// Turn on speaker diarization (`[diarization] enabled`).
+        #[arg(long)]
+        diarization: bool,
     },
     /// Transcribe a file through the running daemon, or in this process with --local.
     Transcribe {
@@ -217,9 +220,9 @@ async fn run() -> anyhow::Result<()> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let log_file = match &cli.command {
-        Command::Serve { config, log_file } => {
-            log_file_path(config.as_deref(), log_file.as_deref())
-        }
+        Command::Serve {
+            config, log_file, ..
+        } => log_file_path(config.as_deref(), log_file.as_deref()),
         _ => None,
     }
     .and_then(open_log_file);
@@ -257,7 +260,11 @@ async fn run() -> anyhow::Result<()> {
             // SAFETY: _exit only terminates the process; nothing here needs a destructor.
             unsafe { libc::_exit(code) }
         }
-        Command::Serve { config, .. } => serve(config).await,
+        Command::Serve {
+            config,
+            diarization,
+            ..
+        } => serve(config, diarization).await,
         Command::Jobs { config, command } => {
             tokio::task::spawn_blocking(move || run_jobs(config, command)).await?
         }
@@ -309,9 +316,10 @@ async fn run() -> anyhow::Result<()> {
 }
 
 /// Startup order: signal handlers, bind, jobs store (takes its lock), preload, then READY and serving.
-async fn serve(config: Option<PathBuf>) -> anyhow::Result<()> {
+async fn serve(config: Option<PathBuf>, diarization: bool) -> anyhow::Result<()> {
     let path = config.unwrap_or_else(default_config_path);
-    let cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
+    let mut cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
+    cfg.diarization.enabled |= diarization;
     let addr = cfg.listen_addr()?;
     hark::auth::load_key(&cfg.server.api_key_file).map_err(|e| anyhow::anyhow!(e))?;
     let shutdown = server::Shutdown::install().context("installing the signal handlers")?;
