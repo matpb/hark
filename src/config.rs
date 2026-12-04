@@ -185,6 +185,10 @@ pub struct DiarizationConfig {
     pub device: String,
     /// Seconds without audio after which the helper closes a session.
     pub lease_secs: u64,
+    /// File passes (`POST /hark/v1/diarize`) running at once; more wait in a FIFO.
+    pub max_concurrent: usize,
+    /// Longest file `POST /hark/v1/diarize` accepts, in seconds of decoded audio.
+    pub max_audio_secs: u64,
 }
 
 impl Default for DiarizationConfig {
@@ -196,6 +200,8 @@ impl Default for DiarizationConfig {
             voiceprint_model: "titanet-large-192".into(),
             device: "auto".into(),
             lease_secs: 30,
+            max_concurrent: 1,
+            max_audio_secs: 14_400,
         }
     }
 }
@@ -520,6 +526,7 @@ mod tests {
         assert_eq!(d.model, "nemotron3-diar");
         assert_eq!(d.voiceprint_model, "titanet-large-192");
         assert_eq!((d.device.as_str(), d.lease_secs), ("auto", 30));
+        assert_eq!((d.max_concurrent, d.max_audio_secs), (1, 14_400));
         let c = Config::from_toml("[diarization]\nenabled = true\nlease_secs = 5").unwrap();
         assert!(c.diarization.enabled && c.diarization.lease_secs == 5);
         assert!(Config::from_toml("[diarization]\nbogus = 1").is_err());

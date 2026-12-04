@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Fake speaker-helper (protocol 1) for tests; no GPU. Behaviour comes from env vars:
-FAKE_ARGV_FILE records argv, FAKE_FRAMES_FILE gets one line per frame, FAKE_OPEN_EXIT and FAKE_ERR_CODE
-fail the open, FAKE_CRASH_AFTER exits 1 after N frames, FAKE_CONTROL_WARNING answers control frames."""
+"""Fake speaker-helper (protocol 1) for tests; behaviour is steered by FAKE_* env vars, see the branches below."""
 import json
 import os
 import struct
 import sys
+import time
 
 argv = sys.argv[1:]
 
@@ -57,6 +56,42 @@ if argv and argv[0] == "embed":
     for t in turns:
         prints[str(t["slot"])] = {"speech_secs": t["end"] - t["start"], "vector": vec(t["slot"])}
     out({"type": "result", "voiceprints": prints})
+    sys.exit(0)
+
+if arg("--preset") == "offline":
+    dev = arg("--device") or "?"
+    side = "CPU" if dev == "cpu" else "GPU"
+    record_argv()
+    code = os.environ.get("FAKE_EXIT_" + side)
+    if code:
+        note("FAKE_RUNS_FILE", json.dumps({"device": dev, "samples": 0, "exit": int(code)}))
+        out({"type": "error", "code": os.environ.get("FAKE_ERR_" + side, "x"), "message": "fake " + side + " refusal"})
+        sys.exit(int(code))
+    prior = 0
+    if os.environ.get("FAKE_RUNS_FILE") and os.path.exists(os.environ["FAKE_RUNS_FILE"]):
+        prior = len(open(os.environ["FAKE_RUNS_FILE"]).read().splitlines())
+    data = sys.stdin.buffer.read()
+    n = len(data) // 4
+    note("FAKE_RUNS_FILE", json.dumps({"device": dev, "samples": n}))
+    if prior < int(os.environ.get("FAKE_FAIL_FIRST", "0")):
+        sys.exit(1)
+    if os.environ.get("FAKE_HANG_" + side):
+        time.sleep(3600)
+    out({"type": "hello", "protocol": 1, "preset": "offline", "device": "cpu" if dev == "cpu" else "gpu:" + dev, "load_secs": 0.25, "vram_mib": 0, "rss_mib": 50, "embeddings": arg("--embeddings") == "true"})
+    if os.environ.get("FAKE_SLEEP"):
+        time.sleep(float(os.environ["FAKE_SLEEP"]))
+    if os.environ.get("FAKE_GARBAGE_" + side):
+        sys.stdout.write("not json at all\n")
+        sys.stdout.flush()
+        sys.exit(0)
+    d = n / 16000.0
+    res = {"type": "result", "duration": d, "speakers": 0, "turns": []}
+    if not os.environ.get("FAKE_NO_SPEECH"):
+        res["speakers"] = 2
+        res["turns"] = [{"slot": 1, "start": 0.0, "end": d / 2}, {"slot": 0, "start": d / 2, "end": d}]
+    if arg("--embeddings") == "true":
+        res["voiceprints"] = {} if os.environ.get("FAKE_NO_SPEECH") else {"0": {"speech_secs": 60.0, "vector": vec(0)}, "1": {"speech_secs": 4.0, "vector": vec(1)}, "5": {"speech_secs": 9.0, "vector": vec(5)}}
+    out(res)
     sys.exit(0)
 
 record_argv()

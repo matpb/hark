@@ -84,7 +84,7 @@ fn checked_id(id: &str) -> Result<(), ApiError> {
     }
 }
 
-fn path_not_allowed() -> ApiError {
+pub(super) fn path_not_allowed() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,
         "invalid_request_error",

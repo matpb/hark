@@ -1,4 +1,4 @@
-//! Speaker diarization through the external `speaker-helper` program (protocol 1): live sessions and voiceprints.
+//! Speaker diarization through the external `speaker-helper` program (protocol 1): live sessions, voiceprints and file passes.
 //! The daemon only spawns the helper and speaks its stdin/stdout protocol; no vector, turn or audio is logged or stored.
 
 use std::collections::BTreeSet;
@@ -24,6 +24,14 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 const EMBED_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_TURNS: usize = 20_000;
+const FILE_TIMEOUT_FLOOR: Duration = Duration::from_secs(60);
+/// Samples per 64 KiB stdin block of a file pass.
+const BLOCK_SAMPLES: usize = 16_384;
+/// A speaker with less speech than this gets no voiceprint (spec 5.2).
+const MIN_PRINT_SECS: f64 = 5.0;
+const SAMPLE_RATE: f64 = 16_000.0;
+
+const DIAR_PARAM: &str = "x_diarize";
 
 const SESSION_PARAM: &str = "x_diarize_session";
 const EMBED_PARAM: &str = "x_embeddings";
@@ -52,6 +60,14 @@ fn embed_err(code: &'static str, message: impl Into<String>) -> DiarError {
     }
 }
 
+fn file_err(code: &'static str, message: impl Into<String>) -> DiarError {
+    DiarError {
+        param: DIAR_PARAM,
+        code,
+        message: message.into(),
+    }
+}
+
 fn off_message() -> &'static str {
     "speaker diarization is off; set `enabled = true` under [diarization] in the config or start with `hark serve --diarization`"
 }
@@ -59,6 +75,11 @@ fn off_message() -> &'static str {
 /// The 400 every diarization route answers while `[diarization] enabled` is false.
 pub fn disabled() -> DiarError {
     session_err("diarization_disabled", off_message())
+}
+
+/// The same refusal with `param: "x_diarize"`, for `POST /hark/v1/diarize`.
+pub fn file_disabled() -> DiarError {
+    file_err("diarization_disabled", off_message())
 }
 
 fn expired() -> DiarError {
@@ -120,11 +141,47 @@ enum State {
     Live(Arc<Session>),
 }
 
+/// What the last file pass left behind for `/hark/v1/status`; codes and numbers only.
+#[derive(Default)]
+struct FileStats {
+    device: Option<String>,
+    device_reason: Option<&'static str>,
+    last_error: Option<&'static str>,
+    load_secs: Option<f64>,
+    realtime_factor: Option<f64>,
+}
+
+/// Shared with the blocking thread of a pass, which outlives a dropped request.
+struct FileShared {
+    permits: Arc<tokio::sync::Semaphore>,
+    running: AtomicU64,
+    queued: AtomicU64,
+    stats: Mutex<FileStats>,
+}
+
+/// Decrements a counter when dropped.
+struct Counted<'a>(&'a AtomicU64);
+
+impl<'a> Counted<'a> {
+    fn new(c: &'a AtomicU64) -> Counted<'a> {
+        c.fetch_add(1, Ordering::SeqCst);
+        Counted(c)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Diarizer {
     config: Arc<Config>,
     registry: Arc<Registry>,
     state: Mutex<State>,
     last_vram_mib: AtomicU64,
+    files: Arc<FileShared>,
+    timeout_floor: Duration,
 }
 
 /// Puts the slot back to `Empty` when an open is dropped or fails before it went live.
@@ -142,11 +199,26 @@ impl Drop for OpeningGuard<'_> {
 impl Diarizer {
     pub fn new(config: Arc<Config>, registry: Arc<Registry>) -> Diarizer {
         Diarizer {
-            config,
             registry,
             state: Mutex::new(State::Empty),
             last_vram_mib: AtomicU64::new(0),
+            files: Arc::new(FileShared {
+                permits: Arc::new(tokio::sync::Semaphore::new(
+                    config.diarization.max_concurrent.max(1),
+                )),
+                running: AtomicU64::new(0),
+                queued: AtomicU64::new(0),
+                stats: Mutex::new(FileStats::default()),
+            }),
+            timeout_floor: FILE_TIMEOUT_FLOOR,
+            config,
         }
+    }
+
+    /// Replaces the 60 s floor of the per-pass timeout; for tests.
+    pub fn with_timeout_floor(mut self, floor: Duration) -> Diarizer {
+        self.timeout_floor = floor;
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -201,11 +273,20 @@ impl Diarizer {
                 _ => Value::Null,
             }
         };
+        let stats = self.files.stats.lock().unwrap_or_else(|p| p.into_inner());
         json!({
             "enabled": self.enabled(),
             "installed": self.installed(),
             "voiceprint_model_installed": self.voiceprint_model_installed(),
             "session": session,
+            "model": self.config.diarization.model,
+            "device": stats.device,
+            "device_reason": stats.device_reason,
+            "running": self.files.running.load(Ordering::SeqCst),
+            "queued": self.files.queued.load(Ordering::SeqCst),
+            "last_error": stats.last_error,
+            "load_secs": stats.load_secs,
+            "realtime_factor": stats.realtime_factor,
         })
     }
 
@@ -436,6 +517,144 @@ impl Diarizer {
         Ok(merge_steps(&lines))
     }
 
+    /// The checks of `POST /hark/v1/diarize` that need no audio, run before any decoding.
+    pub fn file_ready(&self, x_embeddings: bool) -> Result<(), DiarError> {
+        if !self.enabled() {
+            return Err(file_disabled());
+        }
+        if self.helper_path().is_none() || self.diar_model().is_none() {
+            return Err(file_err(
+                "diarizer_not_installed",
+                "the speaker helper or the diarization model is not installed; see diarization.helper and `hark models pull nemotron3-diar`",
+            ));
+        }
+        if x_embeddings && !self.voiceprint_model_installed() {
+            return Err(embed_err(
+                "voiceprint_model_not_installed",
+                format!(
+                    "the voiceprint model is not installed; run `hark models pull {}`",
+                    self.config.diarization.voiceprint_model
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Speaker turns (and voiceprints when asked) for one decoded file, through the helper's offline preset.
+    pub async fn diarize_file(
+        &self,
+        samples: Arc<Vec<f32>>,
+        x_embeddings: bool,
+        status: &StatusReport,
+    ) -> Result<Value, DiarError> {
+        let cfg = &self.config.diarization;
+        if !cfg.enabled {
+            return Err(file_disabled());
+        }
+        let (Some(helper), Some(diar_model)) = (self.helper_path(), self.diar_model()) else {
+            return Err(file_err(
+                "diarizer_not_installed",
+                "the speaker helper or the diarization model is not installed; see diarization.helper and `hark models pull nemotron3-diar`",
+            ));
+        };
+        let embed_model = if x_embeddings {
+            let Some(m) = self.embed_model() else {
+                return Err(embed_err(
+                    "voiceprint_model_not_installed",
+                    format!(
+                        "the voiceprint model is not installed; run `hark models pull {}`",
+                        cfg.voiceprint_model
+                    ),
+                ));
+            };
+            Some(m)
+        } else {
+            None
+        };
+        let (device, reason) = if cfg.device == "cpu" {
+            ("cpu".to_string(), Some("configured"))
+        } else if status.degraded {
+            ("cpu".to_string(), Some("hark_degraded"))
+        } else {
+            let d = if cfg.device == "auto" {
+                status.device.name.clone()
+            } else {
+                cfg.device.clone()
+            };
+            if d == "cpu" {
+                (d, Some("configured"))
+            } else {
+                (d, None)
+            }
+        };
+        let audio_secs = samples.len() as f64 / SAMPLE_RATE;
+        let plan = FilePlan {
+            helper,
+            diar_model,
+            embed_model,
+            embeddings: x_embeddings,
+            device,
+            reason,
+            reserve: self.reserve_mib(status),
+            timeout: file_timeout(self.timeout_floor, audio_secs),
+            samples,
+            voiceprint_model: cfg.voiceprint_model.clone(),
+        };
+
+        let queued = Counted::new(&self.files.queued);
+        let permit = self
+            .files
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| file_err("diarization_failed", "the diarization queue is closed"))?;
+        drop(queued);
+        let files = self.files.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _running = Counted::new(&files.running);
+            let started = Instant::now();
+            let out = run_file_pass(&plan);
+            let wall = started.elapsed().as_secs_f64();
+            let mut st = files.stats.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(l) = out.load_secs {
+                st.load_secs = Some(l);
+            }
+            match out.result {
+                Ok(done) => {
+                    st.device = Some(out.device.clone());
+                    st.device_reason = out.reason;
+                    st.last_error = None;
+                    st.realtime_factor = (audio_secs > 0.0).then(|| wall / audio_secs);
+                    tracing::info!(
+                        device = %out.device,
+                        device_reason = ?out.reason,
+                        audio_secs,
+                        wall_secs = wall,
+                        speakers = done["speakers"].as_array().map_or(0, Vec::len),
+                        "diarization file pass"
+                    );
+                    Ok(done)
+                }
+                Err(e) => {
+                    st.last_error = Some(e.code);
+                    tracing::info!(
+                        device = %out.device,
+                        device_reason = ?out.reason,
+                        audio_secs,
+                        wall_secs = wall,
+                        code = e.code,
+                        "diarization file pass failed"
+                    );
+                    Err(e)
+                }
+            }
+        })
+        .await
+        .map_err(|_| file_err("diarization_failed", "the diarization pass was interrupted"))?
+    }
+
     /// Checks everything `POST /hark/v1/embed` needs before the body is read.
     pub fn embed_ready(&self) -> Result<(PathBuf, PathBuf), DiarError> {
         if !self.enabled() {
@@ -559,6 +778,266 @@ impl Diarizer {
             }
         }
     }
+}
+
+/// `max(floor, audio / 4)`: the wall-clock limit of one helper run.
+fn file_timeout(floor: Duration, audio_secs: f64) -> Duration {
+    floor.max(Duration::from_secs_f64(audio_secs / 4.0))
+}
+
+/// Everything one file pass needs, decided before it queues.
+struct FilePlan {
+    helper: PathBuf,
+    diar_model: PathBuf,
+    embed_model: Option<PathBuf>,
+    embeddings: bool,
+    device: String,
+    reason: Option<&'static str>,
+    reserve: u64,
+    timeout: Duration,
+    samples: Arc<Vec<f32>>,
+    voiceprint_model: String,
+}
+
+/// What one helper run printed and how it ended.
+#[derive(Default)]
+struct RunOutcome {
+    code: Option<i32>,
+    timed_out: bool,
+    result: Option<Value>,
+    load_secs: Option<f64>,
+    hello_device: Option<String>,
+    error_code: String,
+    error_message: String,
+}
+
+struct PassOutcome {
+    result: Result<Value, DiarError>,
+    device: String,
+    reason: Option<&'static str>,
+    load_secs: Option<f64>,
+}
+
+/// Why a GPU run is rerun on the CPU; `None` when it is final (success, or a model problem).
+fn cpu_retry_reason(out: &RunOutcome) -> Option<&'static str> {
+    match out.code {
+        Some(0) if out.result.is_some() && !out.timed_out => None,
+        Some(3) if !out.timed_out => Some("low_vram"),
+        Some(2) if !out.timed_out && out.error_code == "device_not_found" => {
+            Some("device_not_found")
+        }
+        Some(2 | 4) if !out.timed_out => None,
+        _ => Some("vulkan_failed"),
+    }
+}
+
+/// One GPU attempt when planned, then at most one CPU rerun. Blocking: it waits for each child.
+fn run_file_pass(plan: &FilePlan) -> PassOutcome {
+    let mut device = plan.device.clone();
+    let mut reason = plan.reason;
+    let mut out = run_offline(plan, &device);
+    let mut load_secs = out.load_secs;
+    if device != "cpu"
+        && let Some(r) = cpu_retry_reason(&out)
+    {
+        device = "cpu".into();
+        reason = Some(r);
+        out = run_offline(plan, &device);
+        load_secs = out.load_secs.or(load_secs);
+    }
+    let shown = out.hello_device.clone().unwrap_or_else(|| device.clone());
+    let result = finish_file_pass(plan, out);
+    PassOutcome {
+        result,
+        device: shown,
+        reason,
+        load_secs,
+    }
+}
+
+fn finish_file_pass(plan: &FilePlan, out: RunOutcome) -> Result<Value, DiarError> {
+    let failed = || {
+        file_err(
+            "diarization_failed",
+            "the speaker helper failed on this file",
+        )
+    };
+    if out.timed_out {
+        return Err(file_err(
+            "diarization_failed",
+            "the speaker helper ran out of time on this file",
+        ));
+    }
+    match out.code {
+        Some(0) => match out.result.as_ref().and_then(|r| {
+            build_file_response(
+                r,
+                plan.samples.len() as f64 / SAMPLE_RATE,
+                plan.embeddings,
+                &plan.voiceprint_model,
+            )
+        }) {
+            Some(v) => Ok(v),
+            None => Err(failed()),
+        },
+        Some(4) if out.error_code == "embed_model_unavailable" => Err(embed_err(
+            "voiceprint_model_unavailable",
+            helper_message(
+                &out.error_message,
+                "the voiceprint model could not be loaded",
+            ),
+        )),
+        Some(4) => Err(file_err(
+            "diarizer_not_installed",
+            helper_message(
+                &out.error_message,
+                "the diarization model could not be loaded; run `hark models pull nemotron3-diar`",
+            ),
+        )),
+        _ => {
+            tracing::debug!(code = %out.error_code, "speaker helper file pass failed");
+            Err(failed())
+        }
+    }
+}
+
+/// Runs the helper once on `device`, feeding the samples on stdin in 64 KiB blocks.
+fn run_offline(plan: &FilePlan, device: &str) -> RunOutcome {
+    let mut cmd = Command::new(&plan.helper);
+    cmd.args(["--protocol", "1", "--preset", "offline", "--diar-model"])
+        .arg(&plan.diar_model)
+        .args(["--device", device])
+        .args(["--reserve-mib", &plan.reserve.to_string()])
+        .args([
+            "--embeddings",
+            if plan.embeddings { "true" } else { "false" },
+        ]);
+    if let (true, Some(p)) = (plan.embeddings, &plan.embed_model) {
+        cmd.arg("--embed-model").arg(p);
+    }
+    let mut out = RunOutcome::default();
+    let mut child = match cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot start the speaker helper");
+            return out;
+        }
+    };
+    if let Some(err) = child.stderr.take() {
+        log_stderr(err);
+    }
+    let stdin = child.stdin.take();
+    let samples = plan.samples.clone();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut w) = stdin {
+            let mut block = Vec::with_capacity(BLOCK_SAMPLES * 4);
+            for chunk in samples.chunks(BLOCK_SAMPLES) {
+                block.clear();
+                for s in chunk {
+                    block.extend_from_slice(&s.to_le_bytes());
+                }
+                if w.write_all(&block).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let lines = spawn_line_reader(child.stdout.take().expect("piped stdout"), None);
+    let deadline = Instant::now() + plan.timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(Some(line)) => {
+                let v = parse_line(&line);
+                match v["type"].as_str() {
+                    Some("hello") => {
+                        out.load_secs = v["load_secs"].as_f64();
+                        out.hello_device = v["device"].as_str().map(String::from);
+                    }
+                    Some("result") => out.result = Some(v),
+                    Some("error") => {
+                        out.error_code = v["code"].as_str().unwrap_or_default().to_string();
+                        out.error_message = v["message"].as_str().unwrap_or_default().to_string();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                out.timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    out.code = reap(&mut child);
+    let _ = writer.join();
+    out
+}
+
+/// Letters in order of first appearance of each slot: the first slot seen is `A`.
+fn slot_letter(index: usize) -> String {
+    let mut n = index;
+    let mut s = String::new();
+    loop {
+        s.insert(0, char::from(b'A' + (n % 26) as u8));
+        if n < 26 {
+            return s;
+        }
+        n = n / 26 - 1;
+    }
+}
+
+/// The response of `POST /hark/v1/diarize` from the helper's `result` line; `None` when it is malformed.
+fn build_file_response(
+    result: &Value,
+    fallback_duration: f64,
+    embeddings: bool,
+    model: &str,
+) -> Option<Value> {
+    let mut letters: Vec<(u64, String)> = Vec::new();
+    let mut turns = Vec::new();
+    for t in result["turns"].as_array()? {
+        let slot = t["slot"].as_u64()?;
+        let (start, end) = (t["start"].as_f64()?, t["end"].as_f64()?);
+        let pos = match letters.iter().position(|(s, _)| *s == slot) {
+            Some(p) => p,
+            None => {
+                letters.push((slot, slot_letter(letters.len())));
+                letters.len() - 1
+            }
+        };
+        turns.push(json!({"speaker": letters[pos].1, "start": start, "end": end}));
+    }
+    let duration = result["duration"].as_f64().unwrap_or(fallback_duration);
+    let mut out = json!({
+        "duration": duration,
+        "speakers": letters.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>(),
+        "turns": turns,
+    });
+    if embeddings {
+        let mut speakers = serde_json::Map::new();
+        for (slot, letter) in &letters {
+            let p = &result["voiceprints"][slot.to_string()];
+            if p["speech_secs"]
+                .as_f64()
+                .is_some_and(|s| s >= MIN_PRINT_SECS)
+                && p["vector"].is_array()
+            {
+                speakers.insert(
+                    letter.clone(),
+                    json!({"speech_secs": p["speech_secs"], "vector": p["vector"]}),
+                );
+            }
+        }
+        out["voiceprints"] = json!({"model": model, "dims": 192, "speakers": speakers});
+    }
+    Some(out)
 }
 
 fn limit_err() -> DiarError {
@@ -961,6 +1440,71 @@ mod tests {
         assert_eq!(m["voiceprints"]["0"]["speech_secs"], 6.0);
         let none = merge_steps(&[json!({"type":"step","received_secs":1.0,"turns":[]})]);
         assert!(none.get("voiceprints").is_none());
+    }
+
+    #[test]
+    fn letters_follow_first_appearance_and_small_prints_drop() {
+        let r = json!({"type":"result","duration":9.0,"speakers":3,
+            "turns":[{"slot":2,"start":0.0,"end":1.0},{"slot":0,"start":1.0,"end":2.0},{"slot":2,"start":2.0,"end":3.0}],
+            "voiceprints":{"0":{"speech_secs":4.9,"vector":[1.0]},"1":{"speech_secs":50.0,"vector":[2.0]},"2":{"speech_secs":5.0,"vector":[3.0]}}});
+        let v = build_file_response(&r, 1.0, true, "m").unwrap();
+        assert_eq!(v["speakers"], json!(["A", "B"]));
+        assert_eq!(v["turns"][0]["speaker"], "A");
+        assert_eq!(v["turns"][1]["speaker"], "B");
+        assert_eq!(v["turns"][2]["speaker"], "A");
+        let sp = v["voiceprints"]["speakers"].as_object().unwrap();
+        assert_eq!(sp.keys().collect::<Vec<_>>(), ["A"]);
+        assert_eq!(v["voiceprints"]["model"], "m");
+        let none = build_file_response(&json!({"turns":[]}), 2.5, false, "m").unwrap();
+        assert_eq!(none, json!({"duration": 2.5, "speakers": [], "turns": []}));
+        assert!(build_file_response(&json!({"duration": 1.0}), 1.0, false, "m").is_none());
+        assert_eq!(slot_letter(25), "Z");
+        assert_eq!(slot_letter(26), "AA");
+    }
+
+    #[test]
+    fn timeout_is_a_quarter_of_the_audio_with_a_floor() {
+        let floor = Duration::from_secs(60);
+        assert_eq!(file_timeout(floor, 100.0), floor);
+        assert_eq!(file_timeout(floor, 14_400.0), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn cpu_retry_follows_the_exit_code() {
+        let run = |code, error: &str, result: bool| RunOutcome {
+            code,
+            result: result.then(|| json!({})),
+            error_code: error.into(),
+            ..Default::default()
+        };
+        assert_eq!(cpu_retry_reason(&run(Some(0), "", true)), None);
+        assert_eq!(
+            cpu_retry_reason(&run(Some(0), "", false)),
+            Some("vulkan_failed")
+        );
+        assert_eq!(
+            cpu_retry_reason(&run(Some(3), "no_capacity", false)),
+            Some("low_vram")
+        );
+        assert_eq!(
+            cpu_retry_reason(&run(Some(2), "device_not_found", false)),
+            Some("device_not_found")
+        );
+        assert_eq!(cpu_retry_reason(&run(Some(2), "usage", false)), None);
+        assert_eq!(cpu_retry_reason(&run(Some(4), "", false)), None);
+        assert_eq!(
+            cpu_retry_reason(&run(Some(1), "", false)),
+            Some("vulkan_failed")
+        );
+        assert_eq!(
+            cpu_retry_reason(&run(None, "", false)),
+            Some("vulkan_failed")
+        );
+        let t = RunOutcome {
+            timed_out: true,
+            ..Default::default()
+        };
+        assert_eq!(cpu_retry_reason(&t), Some("vulkan_failed"));
     }
 
     #[test]

@@ -351,7 +351,7 @@ All need the bearer key when one is set.
 | `POST /hark/v1/models/{id}/unload` | Unload once idle. |
 | `DELETE /hark/v1/models/{id}` | Delete from `models.dir` (never from `extra_dirs`). |
 
-### Speaker diarization (optional, live sessions and voiceprints)
+### Speaker diarization (optional, live sessions, file passes and voiceprints)
 
 Off by default: a live session holds about 1 GB of VRAM. hark never links the engine; it runs the external `speaker-helper` program (protocol 1) as a child process. Enable it with `hark serve --diarization` or in the config, then fetch the models with `hark models pull nemotron3-diar` and `hark models pull titanet-large-192`.
 
@@ -363,6 +363,8 @@ model = "nemotron3-diar"        # catalog id, looked up in models.dir
 voiceprint_model = "titanet-large-192"
 device = "auto"                 # auto: hark's own GPU; "cpu"; or an exact device description
 lease_secs = 30                 # no audio for this long closes the session
+max_concurrent = 1              # file passes running at once; more wait in a FIFO
+max_audio_secs = 14400          # longest file `POST /hark/v1/diarize` accepts
 ```
 
 | Route | Does |
@@ -371,9 +373,12 @@ lease_secs = 30                 # no audio for this long closes the session
 | `POST /hark/v1/diarize/sessions/{id}/audio` | Body is raw PCM16 mono 16 kHz; answers `{received_secs, turns, voiceprints?}`. |
 | `PATCH /hark/v1/diarize/sessions/{id}` | `{"x_embeddings": bool}` switches voiceprints on or off. |
 | `DELETE /hark/v1/diarize/sessions/{id}` | Final turns and vectors; the helper exits. |
+| `POST /hark/v1/diarize` | Multipart `file` (any format hark decodes, under `max_upload_mb`) or JSON `{"path": "/abs/file.wav"}` under `jobs.path_roots`, plus optional `x_embeddings`. Answers `{duration, speakers: ["A", "B"], turns: [{speaker, start, end}]}`, and with `x_embeddings=true` also `voiceprints: {model, dims, speakers: {"A": {speech_secs, vector}}}`. |
 | `POST /hark/v1/embed` | Multipart `file` plus `turns` (`[{"slot":0,"start":1.0,"end":2.5}]`) answers `{voiceprints}`. |
 
-Every error on these routes is a 400 with `param: "x_diarize_session"` (or `x_embeddings` for voiceprint model problems) and a code: `diarization_disabled`, `diarizer_not_installed`, `voiceprint_model_not_installed`, `voiceprint_model_unavailable`, `no_capacity`, `session_limit`, `session_expired`, `bad_audio`. Vectors exist only in the response; they never reach a log, the status object, a job or disk. `GET /hark/v1/status` shows `diarization` with the live session's device, age, slot count and VRAM.
+`POST /hark/v1/diarize` runs the helper's offline preset once per file and needs no session. Letters follow the first appearance of each speaker in that pass (`A` speaks first) and are not slot numbers; a speaker with under 5 s of single-talker speech has no voiceprint, and a file with no speech answers empty `speakers` and `turns`. The pass uses the GPU unless `device = "cpu"` or hark is `degraded`; if the helper refuses for memory (exit 3), cannot find the device, crashes, times out (`max(60 s, audio / 4)`) or prints no result, hark reruns it once on the CPU and the client sees no error. `GET /hark/v1/status` then reports why in `diarization.device_reason` (`configured`, `hark_degraded`, `low_vram`, `device_not_found`, `vulkan_failed`, or null) next to `device`, `running`, `queued`, `last_error`, `load_secs` and `realtime_factor` of the last pass. Errors on this route carry `param: "x_diarize"` (or `x_embeddings` for voiceprint model problems, `file` for audio) and the codes `diarization_disabled`, `diarizer_not_installed`, `voiceprint_model_not_installed`, `voiceprint_model_unavailable`, `diarization_failed`, `audio_too_long` (decoded audio over `max_audio_secs`) and `invalid_request` (no file or path); a path outside the roots is 403 `path_not_allowed`, as on jobs. More than 8 people talking are merged into 8 speakers.
+
+Every error on the session routes is a 400 with `param: "x_diarize_session"` (or `x_embeddings` for voiceprint model problems) and a code: `diarization_disabled`, `diarizer_not_installed`, `voiceprint_model_not_installed`, `voiceprint_model_unavailable`, `no_capacity`, `session_limit`, `session_expired`, `bad_audio`. Vectors exist only in the response; they never reach a log, the status object, a job or disk. `GET /hark/v1/status` shows `diarization` with the live session's device, age, slot count and VRAM.
 
 ### Errors
 

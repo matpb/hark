@@ -210,6 +210,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(diarize_routes::patch).delete(diarize_routes::close),
         )
         .route(
+            "/hark/v1/diarize",
+            post(diarize_routes::file).layer(DefaultBodyLimit::max(limit)),
+        )
+        .route(
             "/hark/v1/embed",
             post(diarize_routes::embed).layer(DefaultBodyLimit::max(limit)),
         )

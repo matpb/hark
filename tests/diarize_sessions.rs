@@ -75,6 +75,8 @@ impl Transcriber for Eng {
     }
 }
 
+type Env = (&'static str, &'static str);
+
 struct Opts {
     enabled: bool,
     helper: bool,
@@ -84,6 +86,10 @@ struct Opts {
     vram: Option<u64>,
     device: &'static str,
     env: Vec<(&'static str, &'static str)>,
+    max_audio_secs: Option<u64>,
+    max_concurrent: Option<usize>,
+    max_upload_mb: Option<u64>,
+    floor: Option<std::time::Duration>,
 }
 
 impl Default for Opts {
@@ -97,6 +103,10 @@ impl Default for Opts {
             vram: Some(1234),
             device: "auto",
             env: Vec::new(),
+            max_audio_secs: None,
+            max_concurrent: None,
+            max_upload_mb: None,
+            floor: None,
         }
     }
 }
@@ -158,6 +168,7 @@ fn rig(tag: &str, o: Opts) -> Rig {
                 "FAKE_FRAMES_FILE",
                 dir.join("frames.txt").display().to_string(),
             ),
+            ("FAKE_RUNS_FILE", dir.join("runs.txt").display().to_string()),
         ];
         env.extend(o.env.iter().map(|(k, v)| (*k, v.to_string())));
         for (k, v) in env {
@@ -172,6 +183,17 @@ fn rig(tag: &str, o: Opts) -> Rig {
     cfg.diarization.enabled = o.enabled;
     cfg.diarization.helper = helper.display().to_string();
     cfg.diarization.device = o.device.into();
+    cfg.jobs.path_roots = vec![dir.join("audio").display().to_string()];
+    std::fs::create_dir_all(dir.join("audio")).unwrap();
+    if let Some(v) = o.max_audio_secs {
+        cfg.diarization.max_audio_secs = v;
+    }
+    if let Some(v) = o.max_concurrent {
+        cfg.diarization.max_concurrent = v;
+    }
+    if let Some(v) = o.max_upload_mb {
+        cfg.server.max_upload_mb = v;
+    }
     let registry = Arc::new(Registry::new(vec![models], BTreeMap::new()));
     let engine = Arc::new(Eng {
         degraded: o.degraded,
@@ -179,13 +201,17 @@ fn rig(tag: &str, o: Opts) -> Rig {
     });
     let cfg = Arc::new(cfg);
     let jobs = JobManager::open(cfg.clone(), registry.clone(), engine.clone()).unwrap();
-    let state = AppState::new(
+    let mut state = AppState::new(
         cfg.clone(),
-        registry,
+        registry.clone(),
         engine,
         Arc::new(VocabularyStore::new(&cfg.vocabulary)),
         jobs,
     );
+    if let Some(floor) = o.floor {
+        state.diarizer =
+            Arc::new(hark::diarize::Diarizer::new(cfg.clone(), registry).with_timeout_floor(floor));
+    }
     Rig {
         app: router(state),
         dir,
@@ -699,7 +725,9 @@ async fn status_shows_the_session_without_id_or_vectors() {
     let (_, s) = json_req(&r.app, "GET", "/hark/v1/status", None).await;
     assert_eq!(
         s["diarization"],
-        json!({"enabled": true, "installed": true, "voiceprint_model_installed": true, "session": null})
+        json!({"enabled": true, "installed": true, "voiceprint_model_installed": true, "session": null,
+            "model": "nemotron3-diar", "device": null, "device_reason": null, "running": 0, "queued": 0,
+            "last_error": null, "load_secs": null, "realtime_factor": null})
     );
     let (_, v) = open(&r.app, r#"{"x_embeddings":true}"#).await;
     let id = v["id"].as_str().unwrap();
@@ -726,6 +754,522 @@ async fn status_shows_the_session_without_id_or_vectors() {
     let (_, s) = json_req(&off.app, "GET", "/hark/v1/status", None).await;
     assert_eq!(
         s["diarization"],
-        json!({"enabled": false, "installed": false, "voiceprint_model_installed": false, "session": null})
+        json!({"enabled": false, "installed": false, "voiceprint_model_installed": false, "session": null,
+            "model": "nemotron3-diar", "device": null, "device_reason": null, "running": 0, "queued": 0,
+            "last_error": null, "load_secs": null, "realtime_factor": null})
+    );
+}
+
+const X: &str = "x_diarize";
+
+fn file_request(wav: &[u8], embeddings: Option<&str>) -> Request<Body> {
+    let b = "diar-file-boundary";
+    let mut body = Vec::new();
+    if let Some(e) = embeddings {
+        body.extend_from_slice(
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"x_embeddings\"\r\n\r\n{e}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!("--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    Request::post("/hark/v1/diarize")
+        .header("content-type", format!("multipart/form-data; boundary={b}"))
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn diarize(r: &Rig, wav: &[u8], embeddings: Option<&str>) -> (StatusCode, Value) {
+    send(&r.app, file_request(wav, embeddings)).await
+}
+
+async fn diarize_path(r: &Rig, body: &str) -> (StatusCode, Value) {
+    json_req(&r.app, "POST", "/hark/v1/diarize", Some(body)).await
+}
+
+fn runs(r: &Rig) -> Vec<Value> {
+    std::fs::read_to_string(r.dir.join("runs.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn run_devices(r: &Rig) -> Vec<String> {
+    runs(r)
+        .iter()
+        .map(|v| v["device"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn diar_status(r: &Rig) -> Value {
+    json_req(&r.app, "GET", "/hark/v1/status", None).await.1["diarization"].clone()
+}
+
+#[tokio::test]
+async fn file_route_is_off_while_diarization_is_disabled() {
+    let r = rig(
+        "fileoff",
+        Opts {
+            enabled: false,
+            ..Opts::default()
+        },
+    );
+    let res = diarize(&r, &wav_16k(1), None).await;
+    assert_400(&res, X, "diarization_disabled");
+    assert!(
+        res.1["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--diarization"),
+        "{}",
+        res.1
+    );
+    assert_400(
+        &diarize_path(&r, r#"{"path":"/x.wav"}"#).await,
+        X,
+        "diarization_disabled",
+    );
+    assert!(!r.dir.join("argv.json").exists());
+}
+
+#[tokio::test]
+async fn file_route_missing_helper_or_models_are_named_errors() {
+    for (tag, o) in [
+        (
+            "fnohelper",
+            Opts {
+                helper: false,
+                ..Opts::default()
+            },
+        ),
+        (
+            "fnomodel",
+            Opts {
+                diar: false,
+                ..Opts::default()
+            },
+        ),
+    ] {
+        let r = rig(tag, o);
+        let res = diarize(&r, &wav_16k(1), None).await;
+        assert_400(&res, X, "diarizer_not_installed");
+        assert!(
+            res.1["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("hark models pull nemotron3-diar"),
+            "{}",
+            res.1
+        );
+    }
+    let r = rig(
+        "fnotitanet",
+        Opts {
+            embed: false,
+            ..Opts::default()
+        },
+    );
+    assert_400(
+        &diarize(&r, &wav_16k(1), Some("true")).await,
+        E,
+        "voiceprint_model_not_installed",
+    );
+    assert!(!r.dir.join("argv.json").exists());
+    let (st, _) = diarize(&r, &wav_16k(1), Some("false")).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "no embeddings asked, so no titanet needed"
+    );
+}
+
+#[tokio::test]
+async fn an_upload_returns_lettered_turns_and_the_exact_offline_argv() {
+    let r = rig("fup", Opts::default());
+    let (st, v) = diarize(&r, &wav_16k(4), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"duration": 4.0, "speakers": ["A", "B"], "turns": [
+            {"speaker": "A", "start": 0.0, "end": 2.0},
+            {"speaker": "B", "start": 2.0, "end": 4.0}]})
+    );
+    let m = r.models();
+    assert_eq!(
+        r.argv()["argv"],
+        json!([
+            "--protocol",
+            "1",
+            "--preset",
+            "offline",
+            "--diar-model",
+            format!("{m}/{DIAR_FILE}"),
+            "--device",
+            "Test GPU",
+            "--reserve-mib",
+            "1234",
+            "--embeddings",
+            "false",
+        ])
+    );
+    let runs = runs(&r);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["samples"], 64_000);
+    let s = diar_status(&r).await;
+    assert_eq!(s["device"], "gpu:Test GPU");
+    assert!(s["device_reason"].is_null(), "{s}");
+    assert!(s["last_error"].is_null(), "{s}");
+}
+
+#[tokio::test]
+async fn embeddings_are_keyed_by_letter_and_small_prints_drop() {
+    let r = rig("femb", Opts::default());
+    let (st, v) = diarize(&r, &wav_16k(2), Some("true")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["speakers"], json!(["A", "B"]));
+    let p = &v["voiceprints"];
+    assert_eq!(p["model"], "titanet-large-192");
+    assert_eq!(p["dims"], 192);
+    let sp = p["speakers"].as_object().unwrap();
+    assert_eq!(
+        sp.keys().collect::<Vec<_>>(),
+        ["B"],
+        "A (slot 1) has 4 s, slot 5 has no turn"
+    );
+    assert_eq!(sp["B"]["speech_secs"], 60.0);
+    assert_eq!(sp["B"]["vector"].as_array().unwrap().len(), 192);
+    let a = r.argv()["argv"].to_string();
+    let m = r.models();
+    assert!(a.contains(r#""--embeddings","true""#), "{a}");
+    assert!(
+        a.contains(&format!(r#""--embed-model","{m}/{EMBED_FILE}""#)),
+        "{a}"
+    );
+    let (_, plain) = diarize(&r, &wav_16k(2), Some("false")).await;
+    assert!(plain.get("voiceprints").is_none(), "{plain}");
+}
+
+#[tokio::test]
+async fn a_json_path_under_the_roots_works_and_others_are_403() {
+    let r = rig("fpath", Opts::default());
+    let inside = r.dir.join("audio/a.wav");
+    std::fs::write(&inside, wav_16k(3)).unwrap();
+    let body = json!({"path": inside.display().to_string(), "x_embeddings": true}).to_string();
+    let (st, v) = diarize_path(&r, &body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["duration"], 3.0);
+    assert!(v["voiceprints"]["speakers"].is_object(), "{v}");
+    let outside = r.dir.join("outside.wav");
+    std::fs::write(&outside, wav_16k(1)).unwrap();
+    for bad in [
+        outside.display().to_string(),
+        "relative.wav".into(),
+        r.dir.join("audio/missing.wav").display().to_string(),
+        r.dir.join("audio").display().to_string(),
+    ] {
+        let (st, v) = diarize_path(&r, &json!({"path": bad}).to_string()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["error"]["code"], "path_not_allowed", "{v}");
+    }
+    assert_eq!(runs(&r).len(), 1, "refused paths never reach the helper");
+}
+
+#[tokio::test]
+async fn requests_without_usable_input_are_400_on_file() {
+    let r = rig("fnoinput", Opts::default());
+    assert_400(&diarize_path(&r, "{}").await, "file", "invalid_request");
+    assert_400(
+        &diarize_path(&r, r#"{"path":"/x.wav","x_embeddings":"yes"}"#).await,
+        E,
+        "invalid_value",
+    );
+    let empty_form = Request::post("/hark/v1/diarize")
+        .header("content-type", "multipart/form-data; boundary=zz")
+        .body(Body::from("--zz--\r\n"))
+        .unwrap();
+    assert_400(&send(&r.app, empty_form).await, "file", "invalid_request");
+    let plain = Request::post("/hark/v1/diarize")
+        .header("content-type", "text/plain")
+        .body(Body::from("hello"))
+        .unwrap();
+    assert_400(&send(&r.app, plain).await, "file", "invalid_request");
+    assert_400(
+        &diarize(&r, &wav_16k(1), Some("maybe")).await,
+        E,
+        "invalid_value",
+    );
+    assert!(runs(&r).is_empty());
+}
+
+#[tokio::test]
+async fn no_speech_is_empty_lists() {
+    let r = rig(
+        "fnospeech",
+        Opts {
+            env: vec![("FAKE_NO_SPEECH", "1")],
+            ..Opts::default()
+        },
+    );
+    let (st, v) = diarize(&r, &wav_16k(2), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v, json!({"duration": 2.0, "speakers": [], "turns": []}));
+    let (_, v) = diarize(&r, &wav_16k(2), Some("true")).await;
+    assert_eq!(v["turns"], json!([]));
+    assert_eq!(v["voiceprints"]["speakers"], json!({}));
+}
+
+#[tokio::test]
+async fn cpu_is_chosen_when_configured_or_when_hark_is_degraded() {
+    let r = rig(
+        "fcfg",
+        Opts {
+            device: "cpu",
+            ..Opts::default()
+        },
+    );
+    assert_eq!(diarize(&r, &wav_16k(1), None).await.0, StatusCode::OK);
+    assert_eq!(run_devices(&r), ["cpu"]);
+    let s = diar_status(&r).await;
+    assert_eq!(
+        (s["device"].as_str(), s["device_reason"].as_str()),
+        (Some("cpu"), Some("configured"))
+    );
+    let r = rig(
+        "fdeg",
+        Opts {
+            degraded: true,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(diarize(&r, &wav_16k(1), None).await.0, StatusCode::OK);
+    assert_eq!(run_devices(&r), ["cpu"]);
+    assert_eq!(diar_status(&r).await["device_reason"], "hark_degraded");
+}
+
+#[tokio::test]
+async fn a_failed_gpu_pass_reruns_once_on_cpu_with_its_reason() {
+    let cases: [(&str, Vec<Env>, &str); 5] = [
+        (
+            "exit3",
+            vec![("FAKE_EXIT_GPU", "3"), ("FAKE_ERR_GPU", "no_capacity")],
+            "low_vram",
+        ),
+        (
+            "nodev",
+            vec![("FAKE_EXIT_GPU", "2"), ("FAKE_ERR_GPU", "device_not_found")],
+            "device_not_found",
+        ),
+        (
+            "crash",
+            vec![("FAKE_EXIT_GPU", "1"), ("FAKE_ERR_GPU", "boom")],
+            "vulkan_failed",
+        ),
+        ("garbage", vec![("FAKE_GARBAGE_GPU", "1")], "vulkan_failed"),
+        ("hang", vec![("FAKE_HANG_GPU", "1")], "vulkan_failed"),
+    ];
+    for (tag, env, reason) in cases {
+        let r = rig(
+            tag,
+            Opts {
+                env,
+                floor: Some(std::time::Duration::from_secs(1)),
+                ..Opts::default()
+            },
+        );
+        let (st, v) = diarize(&r, &wav_16k(2), None).await;
+        assert_eq!(st, StatusCode::OK, "{tag}: {v}");
+        assert_eq!(v["speakers"], json!(["A", "B"]), "{tag}");
+        assert_eq!(run_devices(&r), ["Test GPU", "cpu"], "{tag}");
+        let s = diar_status(&r).await;
+        assert_eq!(s["device"], "cpu", "{tag}");
+        assert_eq!(s["device_reason"], reason, "{tag}");
+        assert!(s["last_error"].is_null(), "{tag}: {s}");
+        let (st, _) = json_req(&r.app, "GET", "/health", None).await;
+        assert_eq!(st, StatusCode::OK, "{tag}: health stays ok");
+    }
+}
+
+#[tokio::test]
+async fn model_problems_are_not_retried_on_cpu() {
+    let r = rig(
+        "fexit4a",
+        Opts {
+            env: vec![
+                ("FAKE_EXIT_GPU", "4"),
+                ("FAKE_ERR_GPU", "embed_model_unavailable"),
+            ],
+            ..Opts::default()
+        },
+    );
+    assert_400(
+        &diarize(&r, &wav_16k(1), Some("true")).await,
+        E,
+        "voiceprint_model_unavailable",
+    );
+    assert_eq!(run_devices(&r), ["Test GPU"]);
+    let r = rig(
+        "fexit4b",
+        Opts {
+            env: vec![
+                ("FAKE_EXIT_GPU", "4"),
+                ("FAKE_ERR_GPU", "model_unavailable"),
+            ],
+            ..Opts::default()
+        },
+    );
+    assert_400(
+        &diarize(&r, &wav_16k(1), None).await,
+        X,
+        "diarizer_not_installed",
+    );
+    assert_eq!(run_devices(&r), ["Test GPU"]);
+}
+
+#[tokio::test]
+async fn a_failing_cpu_pass_is_diarization_failed_and_the_next_request_works() {
+    let r = rig(
+        "ffail",
+        Opts {
+            env: vec![("FAKE_FAIL_FIRST", "2")],
+            ..Opts::default()
+        },
+    );
+    let res = diarize(&r, &wav_16k(1), None).await;
+    assert_400(&res, X, "diarization_failed");
+    assert_eq!(run_devices(&r), ["Test GPU", "cpu"]);
+    assert_eq!(diar_status(&r).await["last_error"], "diarization_failed");
+    let (st, _) = json_req(&r.app, "GET", "/health", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v) = diarize(&r, &wav_16k(1), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(diar_status(&r).await["last_error"].is_null());
+    for (tag, env) in [
+        ("cpuexit3", vec![("FAKE_EXIT_CPU", "3")]),
+        ("cpuexit2", vec![("FAKE_EXIT_CPU", "2")]),
+        ("cpugarbage", vec![("FAKE_GARBAGE_CPU", "1")]),
+        ("cpuhang", vec![("FAKE_HANG_CPU", "1")]),
+    ] {
+        let r = rig(
+            tag,
+            Opts {
+                device: "cpu",
+                env,
+                floor: Some(std::time::Duration::from_secs(1)),
+                ..Opts::default()
+            },
+        );
+        assert_400(
+            &diarize(&r, &wav_16k(1), None).await,
+            X,
+            "diarization_failed",
+        );
+        assert_eq!(run_devices(&r), ["cpu"], "{tag}: no second rerun");
+    }
+}
+
+#[tokio::test]
+async fn audio_over_the_limit_and_undecodable_audio_are_400_on_file() {
+    let r = rig(
+        "flong",
+        Opts {
+            max_audio_secs: Some(3),
+            ..Opts::default()
+        },
+    );
+    assert_400(
+        &diarize(&r, &wav_16k(4), None).await,
+        "file",
+        "audio_too_long",
+    );
+    let inside = r.dir.join("audio/long.wav");
+    std::fs::write(&inside, wav_16k(4)).unwrap();
+    let body = json!({"path": inside.display().to_string()}).to_string();
+    assert_400(&diarize_path(&r, &body).await, "file", "audio_too_long");
+    assert_eq!(diarize(&r, &wav_16k(3), None).await.0, StatusCode::OK);
+    let res = diarize(&r, b"this is not audio at all", None).await;
+    assert_400(&res, "file", "invalid_audio");
+    assert_eq!(runs(&r).len(), 1, "only the 3 s file reached the helper");
+}
+
+#[tokio::test]
+async fn uploads_over_max_upload_mb_are_413() {
+    let r = rig(
+        "fbig",
+        Opts {
+            max_upload_mb: Some(1),
+            ..Opts::default()
+        },
+    );
+    let big = vec![0u8; 2 * 1024 * 1024];
+    let (st, v) = diarize(&r, &big, None).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    assert_eq!(v["error"]["code"], "file_too_large");
+}
+
+#[tokio::test]
+async fn passes_queue_in_a_fifo_and_status_counts_them() {
+    for (max, want) in [(1usize, (1u64, 1u64)), (2, (2, 0))] {
+        let r = rig(
+            "fqueue",
+            Opts {
+                max_concurrent: Some(max),
+                env: vec![("FAKE_SLEEP", "1.5")],
+                ..Opts::default()
+            },
+        );
+        let wav = wav_16k(1);
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let app = r.app.clone();
+            let req = file_request(&wav, None);
+            tasks.push(tokio::spawn(async move { send(&app, req).await }));
+        }
+        let mut seen = false;
+        for _ in 0..40 {
+            let s = diar_status(&r).await;
+            if (s["running"].as_u64(), s["queued"].as_u64()) == (Some(want.0), Some(want.1)) {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            seen,
+            "max_concurrent {max}: never saw running {} queued {}",
+            want.0, want.1
+        );
+        for t in tasks {
+            assert_eq!(t.await.unwrap().0, StatusCode::OK);
+        }
+        let s = diar_status(&r).await;
+        assert_eq!(
+            (s["running"].as_u64(), s["queued"].as_u64()),
+            (Some(0), Some(0))
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_carries_numbers_and_codes_only() {
+    let r = rig("fstatus", Opts::default());
+    diarize(&r, &wav_16k(2), Some("true")).await;
+    let s = diar_status(&r).await;
+    assert_eq!(s["model"], "nemotron3-diar");
+    assert_eq!(s["load_secs"], 0.25);
+    assert!(s["realtime_factor"].as_f64().unwrap() > 0.0, "{s}");
+    assert_eq!(
+        (s["running"].as_u64(), s["queued"].as_u64()),
+        (Some(0), Some(0))
+    );
+    let text = s.to_string();
+    assert!(
+        !text.contains("vector") && !text.contains("turns") && !text.contains(".wav"),
+        "{text}"
     );
 }
