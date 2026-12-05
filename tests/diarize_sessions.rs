@@ -455,7 +455,10 @@ async fn one_session_at_a_time_and_delete_frees_the_slot() {
     let r = rig("limit", Opts::default());
     let (st, v) = open(&r.app, r#"{"x_embeddings":true}"#).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let id = v["id"].as_str().unwrap().to_string();
+    let id = v["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session did not open: {v}"))
+        .to_string();
     assert_eq!(id.len(), 64);
     assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(v["device"], "gpu:Test GPU");
@@ -511,7 +514,9 @@ async fn unknown_session_is_session_expired_never_404() {
 async fn bad_audio_never_reaches_the_helper() {
     let r = rig("bad", Opts::default());
     let (_, v) = open(&r.app, "{}").await;
-    let id = v["id"].as_str().unwrap();
+    let id = v["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session did not open: {v}"));
     assert_400(&audio(&r.app, id, Vec::new()).await, S, "bad_audio");
     assert_400(&audio(&r.app, id, vec![0u8; 3]).await, S, "bad_audio");
     assert!(r.frames().is_empty());
@@ -523,7 +528,9 @@ async fn bad_audio_never_reaches_the_helper() {
 async fn audio_returns_the_step_line_without_its_type() {
     let r = rig("audio", Opts::default());
     let (_, v) = open(&r.app, "{}").await;
-    let id = v["id"].as_str().unwrap();
+    let id = v["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session did not open: {v}"));
     let (st, step) = audio(&r.app, id, secs(1)).await;
     assert_eq!(st, StatusCode::OK, "{step}");
     assert!(step.get("type").is_none());
@@ -540,7 +547,9 @@ async fn audio_returns_the_step_line_without_its_type() {
 async fn embeddings_on_return_192_float_vectors() {
     let r = rig("vectors", Opts::default());
     let (_, v) = open(&r.app, r#"{"x_embeddings":true}"#).await;
-    let id = v["id"].as_str().unwrap();
+    let id = v["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session did not open: {v}"));
     let (_, step) = audio(&r.app, id, secs(1)).await;
     let vector = step["voiceprints"]["0"]["vector"].as_array().unwrap();
     assert_eq!(vector.len(), 192);
@@ -551,7 +560,9 @@ async fn embeddings_on_return_192_float_vectors() {
 async fn a_25_second_body_is_three_frames_and_one_merged_answer() {
     let r = rig("merge", Opts::default());
     let (_, v) = open(&r.app, r#"{"x_embeddings":true}"#).await;
-    let id = v["id"].as_str().unwrap();
+    let id = v["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session did not open: {v}"));
     let (st, step) = audio(&r.app, id, secs(25)).await;
     assert_eq!(st, StatusCode::OK, "{step}");
     assert_eq!(r.frames(), ["frame 160000", "frame 160000", "frame 80000"]);
@@ -568,7 +579,9 @@ async fn a_25_second_body_is_three_frames_and_one_merged_answer() {
 async fn patch_switches_voiceprints_on() {
     let r = rig("patch", Opts::default());
     let (_, v) = open(&r.app, "{}").await;
-    let id = v["id"].as_str().unwrap();
+    let id = v["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session did not open: {v}"));
     let (_, step) = audio(&r.app, id, secs(1)).await;
     assert!(step.get("voiceprints").is_none());
     let (st, ctl) = json_req(
@@ -600,7 +613,9 @@ async fn patch_warnings_are_400_and_the_session_keeps_running() {
             },
         );
         let (_, v) = open(&r.app, "{}").await;
-        let id = v["id"].as_str().unwrap();
+        let id = v["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session did not open: {v}"));
         let patch = json_req(
             &r.app,
             "PATCH",
@@ -624,7 +639,9 @@ async fn a_crashed_helper_expires_the_session_and_frees_the_slot() {
         },
     );
     let (_, v) = open(&r.app, "{}").await;
-    let id = v["id"].as_str().unwrap();
+    let id = v["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session did not open: {v}"));
     assert_eq!(audio(&r.app, id, secs(1)).await.0, StatusCode::OK);
     assert_400(&audio(&r.app, id, secs(1)).await, S, "session_expired");
     let (st, _) = open(&r.app, "{}").await;
@@ -730,7 +747,9 @@ async fn status_shows_the_session_without_id_or_vectors() {
             "last_error": null, "load_secs": null, "realtime_factor": null})
     );
     let (_, v) = open(&r.app, r#"{"x_embeddings":true}"#).await;
-    let id = v["id"].as_str().unwrap();
+    let id = v["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session did not open: {v}"));
     audio(&r.app, id, secs(1)).await;
     audio(&r.app, id, secs(1)).await;
     let (_, s) = json_req(&r.app, "GET", "/hark/v1/status", None).await;
