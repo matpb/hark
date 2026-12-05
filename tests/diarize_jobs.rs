@@ -767,8 +767,7 @@ async fn speakers_are_refused_at_submit_when_off_or_not_installed_and_nothing_is
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn x_embeddings_is_refused_whatever_its_value_and_a_bad_x_diarize_is_invalid() {
     let r = rig("emb", Opts::default());
-    let message =
-        "voiceprints are not available on jobs; use POST /hark/v1/diarize or the session routes";
+    let message = "voiceprints are not available on transcriptions or jobs; use POST /hark/v1/diarize or the session routes";
     for fields in [
         vec![M, ("x_embeddings", "true")],
         vec![M, ("x_embeddings", "false")],

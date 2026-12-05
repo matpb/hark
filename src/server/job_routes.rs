@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use super::{
     ApiError, AppState, Form, Format, ParsedRequest, internal, parse_format_for, parse_x_diarize,
-    plain, read_form, render_speakers, speaker_error, validate_fields_for, validate_granularities,
+    plain, read_form, refuse_embeddings, render_speakers, speaker_error, validate_fields_for,
+    validate_granularities,
 };
 use crate::format;
 use crate::jobs::{
@@ -243,18 +244,6 @@ fn job_options(
             .map(str::to_string),
         diarize,
     })
-}
-
-/// Voiceprints are not part of jobs (D30): the field is refused whatever its value.
-fn refuse_embeddings(form: &Form) -> Result<(), ApiError> {
-    if form.x_embeddings.is_some() {
-        return Err(ApiError::invalid(
-            "x_embeddings",
-            "invalid_value",
-            "voiceprints are not available on jobs; use POST /hark/v1/diarize or the session routes",
-        ));
-    }
-    Ok(())
 }
 
 /// The param that asked for speakers on submit, after the checks that need no audio.

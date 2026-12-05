@@ -541,6 +541,22 @@ async fn x_diarize_must_be_true_or_false() {
 }
 
 #[tokio::test]
+async fn x_embeddings_is_refused_whatever_its_value_and_the_helper_never_starts() {
+    let r = rig("emb", Opts::default());
+    let message = "voiceprints are not available on transcriptions or jobs; use POST /hark/v1/diarize or the session routes";
+    for v in ["true", "false", ""] {
+        for diarize in [None, Some(("x_diarize", "true"))] {
+            let mut fields = vec![M, ("x_embeddings", v)];
+            fields.extend(diarize);
+            let res = post_json(&r, &fields).await;
+            assert_400(&res, "x_embeddings", "invalid_value");
+            assert_eq!(res.1["error"]["message"], message);
+        }
+    }
+    assert!(r.runs().is_empty(), "the helper never started");
+}
+
+#[tokio::test]
 async fn disabled_is_refused_before_decoding_with_the_asking_param() {
     let r = rig(
         "off",

@@ -550,6 +550,18 @@ fn parse_x_diarize(raw: Option<&str>) -> Result<bool, ApiError> {
     }
 }
 
+/// Voiceprints are not part of transcriptions or jobs (D30): the field is refused whatever its value.
+fn refuse_embeddings(form: &Form) -> Result<(), ApiError> {
+    if form.x_embeddings.is_some() {
+        return Err(ApiError::invalid(
+            "x_embeddings",
+            "invalid_value",
+            "voiceprints are not available on transcriptions or jobs; use POST /hark/v1/diarize or the session routes",
+        ));
+    }
+    Ok(())
+}
+
 fn validate(mut form: Form) -> Result<ParsedRequest, ApiError> {
     let audio = form.file.take().ok_or_else(|| {
         ApiError::invalid(
@@ -558,6 +570,7 @@ fn validate(mut form: Form) -> Result<ParsedRequest, ApiError> {
             "you must provide the `file` field",
         )
     })?;
+    refuse_embeddings(&form)?;
     let x_diarize = parse_x_diarize(form.x_diarize.as_deref())?;
     let mut req = ParsedRequest {
         audio,

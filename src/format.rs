@@ -140,7 +140,7 @@ pub struct SpokenWord {
     pub start: f64,
     pub end: f64,
     pub letter: String,
-    /// Byte offset of the word in its segment's text; `None` when any word of the segment was not found.
+    /// Byte offset of the word in its segment's text; `None` when the word was not found there.
     pub at: Option<usize>,
 }
 
@@ -250,22 +250,70 @@ impl Spoken {
     }
 }
 
-/// Finds each word in the segment text, forward and case-sensitive; sets `at` only when every word is found.
-fn locate_words(seg: &mut SpokenSegment) {
-    let mut pos = 0;
-    let mut found = Vec::with_capacity(seg.words.len());
-    for w in &seg.words {
-        let word = w.text.trim();
-        match seg.text.get(pos..).and_then(|rest| rest.find(word)) {
-            Some(i) => {
-                found.push(pos + i);
-                pos += i + word.len();
+/// True when `c` at byte `i` of `text` belongs to a word: alphanumeric, or an apostrophe between alphanumerics.
+fn word_char_at(text: &str, i: usize, c: char) -> bool {
+    if c.is_alphanumeric() {
+        return true;
+    }
+    c == '\''
+        && text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        && text[i + 1..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
+}
+
+/// Byte range of the first case-insensitive whole-word match of `word` in `text` at or after `from`.
+fn find_word(text: &str, from: usize, word: &str) -> Option<(usize, usize)> {
+    if word.is_empty() {
+        return None;
+    }
+    let wchars: Vec<char> = word.chars().collect();
+    for (i, _) in text.get(from..)?.char_indices().map(|(i, c)| (from + i, c)) {
+        let before_ok = text[..i]
+            .char_indices()
+            .next_back()
+            .is_none_or(|(j, c)| !word_char_at(text, j, c));
+        if !before_ok {
+            continue;
+        }
+        let mut chars = text[i..].char_indices();
+        let mut end = i;
+        let mut matched = true;
+        for &w in &wchars {
+            match chars.next() {
+                Some((k, c)) if c.to_lowercase().eq(w.to_lowercase()) => end = i + k + c.len_utf8(),
+                _ => {
+                    matched = false;
+                    break;
+                }
             }
-            None => return,
+        }
+        if !matched {
+            continue;
+        }
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !word_char_at(text, end, c));
+        if after_ok {
+            return Some((i, end));
         }
     }
-    for (w, at) in seg.words.iter_mut().zip(found) {
-        w.at = Some(at);
+    None
+}
+
+/// Finds each word in the segment text, forward and case-insensitive at word boundaries; a word not found keeps `at` None.
+fn locate_words(seg: &mut SpokenSegment) {
+    let mut pos = 0;
+    for w in &mut seg.words {
+        if let Some((start, end)) = find_word(&seg.text, pos, w.text.trim()) {
+            w.at = Some(start);
+            pos = end;
+        }
     }
 }
 
@@ -293,39 +341,66 @@ fn runs_of(seg: &SpokenSegment) -> Vec<Run> {
             .filter(|r| !r.text.is_empty())
             .collect();
     }
-    let located = seg.words.iter().all(|w| w.at.is_some());
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    for (i, w) in seg.words.iter().enumerate() {
-        match groups.last_mut() {
-            Some((first, last)) if seg.words[*first].letter == w.letter => *last = i,
-            _ => groups.push((i, i)),
+    if seg.words.iter().all(|w| w.at.is_none()) {
+        let mut out: Vec<Run> = Vec::new();
+        for w in &seg.words {
+            let text = w.text.trim();
+            match out.last_mut() {
+                Some(r) if r.letter == w.letter => {
+                    r.end = w.end;
+                    if !text.is_empty() {
+                        if !r.text.is_empty() {
+                            r.text.push(' ');
+                        }
+                        r.text.push_str(text);
+                    }
+                }
+                _ => out.push(Run {
+                    letter: w.letter.clone(),
+                    start: w.start,
+                    end: w.end,
+                    text: text.to_string(),
+                }),
+            }
         }
+        out.retain(|r| !r.text.is_empty());
+        return out;
+    }
+    // (letter, start, end, position of first located word) per run after merging.
+    let mut runs: Vec<(String, f64, f64, Option<usize>)> = Vec::new();
+    let mut lead: Option<f64> = None;
+    let mut i = 0;
+    while i < seg.words.len() {
+        let letter = &seg.words[i].letter;
+        let mut j = i;
+        while j + 1 < seg.words.len() && seg.words[j + 1].letter == *letter {
+            j += 1;
+        }
+        let at = seg.words[i..=j].iter().find_map(|w| w.at);
+        let (start, end) = (seg.words[i].start, seg.words[j].end);
+        match (at, runs.last_mut()) {
+            (None, Some(prev)) => prev.2 = end,
+            (None, None) => lead = lead.or(Some(start)),
+            (Some(_), Some(prev)) if prev.0 == *letter => prev.2 = end,
+            (Some(_), _) => runs.push((letter.clone(), lead.take().unwrap_or(start), end, at)),
+        }
+        i = j + 1;
     }
     let mut out = Vec::new();
-    for (g, &(first, last)) in groups.iter().enumerate() {
-        let text = if located {
-            let from = seg.words[first].at.unwrap_or(0);
-            let to = groups
-                .get(g + 1)
-                .and_then(|&(next, _)| seg.words[next].at)
-                .unwrap_or(seg.text.len());
-            seg.text
-                .get(from..to)
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        } else {
-            seg.words[first..=last]
-                .iter()
-                .map(|w| w.text.trim())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+    for (k, (letter, start, end, at)) in runs.iter().enumerate() {
+        let from = at.unwrap_or(0);
+        let to = runs.get(k + 1).and_then(|r| r.3).unwrap_or(seg.text.len());
+        let text = seg
+            .text
+            .get(from..to)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         if !text.is_empty() {
             out.push(Run {
-                letter: seg.words[first].letter.clone(),
-                start: seg.words[first].start,
-                end: seg.words[last].end,
+                letter: letter.clone(),
+                start: *start,
+                end: *end,
                 text,
             });
         }
@@ -659,13 +734,13 @@ mod tests {
     }
 
     #[test]
-    fn a_word_missing_from_the_segment_text_falls_back_to_single_spaces() {
+    fn a_word_missing_from_the_segment_text_keeps_the_punctuation() {
         let mut words = second_words();
         words[1] = trimmed_word("moar", 4.3, 4.6);
         let sp = speaker_sample(words);
         assert_eq!(
             render_text_speakers(&sp),
-            "A: Are we, we're not allowed.\nB: Yes. And moar please"
+            "A: Are we, we're not allowed.\nB: Yes. And more, please."
         );
     }
 
@@ -686,5 +761,118 @@ mod tests {
         assert_eq!(language_name(Some("fr")), "french");
         assert_eq!(language_name(None), "");
         assert_eq!(language_name(Some("zz")), "");
+    }
+
+    fn located(text: &str, words: &[(&str, &str)]) -> Vec<(String, f64, f64, String)> {
+        let mut seg = SpokenSegment {
+            text: text.into(),
+            words: words
+                .iter()
+                .enumerate()
+                .map(|(i, (w, l))| SpokenWord {
+                    text: (*w).into(),
+                    start: i as f64,
+                    end: i as f64 + 1.0,
+                    letter: (*l).into(),
+                    at: None,
+                })
+                .collect(),
+            from_words: true,
+        };
+        locate_words(&mut seg);
+        runs_of(&seg)
+            .into_iter()
+            .map(|r| (r.letter, r.start, r.end, r.text))
+            .collect()
+    }
+
+    fn texts(runs: &[(String, f64, f64, String)]) -> Vec<(&str, &str)> {
+        runs.iter().map(|r| (r.0.as_str(), r.3.as_str())).collect()
+    }
+
+    #[test]
+    fn runs_match_case_insensitively() {
+        let w = [
+            "you",
+            "want",
+            "to",
+            "integrate",
+            "everything",
+            "into",
+            "one",
+            "like",
+        ];
+        let words: Vec<(&str, &str)> = w.iter().map(|x| (*x, "A")).collect();
+        let r = located(" You want to integrate everything into one, like.", &words);
+        assert_eq!(
+            texts(&r),
+            [("A", "You want to integrate everything into one, like.")]
+        );
+    }
+
+    #[test]
+    fn runs_match_only_at_word_boundaries() {
+        let all = [
+            ("That", "A"),
+            ("a", "A"),
+            ("bit", "A"),
+            ("a", "A"),
+            ("test", "A"),
+        ];
+        let r = located(" That a bit, a test.", &all);
+        assert_eq!(texts(&r), [("A", "That a bit, a test.")]);
+        let split = [
+            ("That", "A"),
+            ("a", "A"),
+            ("bit", "B"),
+            ("a", "A"),
+            ("test", "A"),
+        ];
+        let r = located(" That a bit, a test.", &split);
+        assert_eq!(
+            texts(&r),
+            [("A", "That a"), ("B", "bit,"), ("A", "a test.")]
+        );
+    }
+
+    #[test]
+    fn runs_keep_punctuation_when_a_word_is_missing() {
+        let w = [
+            ("We", "A"),
+            ("have", "A"),
+            ("three", "A"),
+            ("options", "A"),
+            ("right", "A"),
+        ];
+        let r = located(" We have 3 options, right?", &w);
+        assert_eq!(texts(&r), [("A", "We have 3 options, right?")]);
+    }
+
+    #[test]
+    fn missing_word_that_is_a_whole_run_merges_into_the_previous_run() {
+        let w = [("Yes", "A"), ("okey", "B"), ("Go", "A"), ("on", "A")];
+        let r = located(" Yes, okay. Go on.", &w);
+        assert_eq!(texts(&r), [("A", "Yes, okay. Go on.")]);
+        assert_eq!((r[0].1, r[0].2), (0.0, 4.0));
+    }
+
+    #[test]
+    fn missing_first_run_merges_into_the_next_run() {
+        let w = [("hmm", "B"), ("Yes", "A"), ("sure", "A")];
+        let r = located(" Yes, sure.", &w);
+        assert_eq!(texts(&r), [("A", "Yes, sure.")]);
+        assert_eq!((r[0].1, r[0].2), (0.0, 3.0));
+    }
+
+    #[test]
+    fn nothing_located_falls_back_to_joined_words() {
+        let r = located(" ...", &[("alpha", "A"), ("beta", "A")]);
+        assert_eq!(texts(&r), [("A", "alpha beta")]);
+    }
+
+    #[test]
+    fn apostrophe_belongs_to_the_word() {
+        let r = located(" We're done.", &[("we're", "A"), ("done", "A")]);
+        assert_eq!(texts(&r), [("A", "We're done.")]);
     }
 }
