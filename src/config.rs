@@ -191,11 +191,31 @@ pub struct DiarizationConfig {
     pub max_audio_secs: u64,
 }
 
+/// Where the installers put the speaker helper: `%LOCALAPPDATA%\hark\speaker-helper` on Windows, `~/.local/lib/speaker-helper` elsewhere.
+#[cfg(windows)]
+pub fn default_helper() -> String {
+    match dirs::data_local_dir() {
+        Some(d) => d
+            .join("hark")
+            .join("speaker-helper")
+            .join("speaker-helper.exe")
+            .to_string_lossy()
+            .into_owned(),
+        None => "~/.local/lib/speaker-helper/speaker-helper.exe".into(),
+    }
+}
+
+/// Where the installers put the speaker helper: `%LOCALAPPDATA%\hark\speaker-helper` on Windows, `~/.local/lib/speaker-helper` elsewhere.
+#[cfg(not(windows))]
+pub fn default_helper() -> String {
+    "~/.local/lib/speaker-helper/speaker-helper".into()
+}
+
 impl Default for DiarizationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            helper: "~/.local/lib/speaker-helper/speaker-helper".into(),
+            helper: default_helper(),
             model: "nemotron3-diar".into(),
             voiceprint_model: "titanet-large-192".into(),
             device: "auto".into(),
@@ -530,6 +550,32 @@ mod tests {
         let c = Config::from_toml("[diarization]\nenabled = true\nlease_secs = 5").unwrap();
         assert!(c.diarization.enabled && c.diarization.lease_secs == 5);
         assert!(Config::from_toml("[diarization]\nbogus = 1").is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn default_helper_is_the_unix_path() {
+        assert_eq!(
+            default_helper(),
+            "~/.local/lib/speaker-helper/speaker-helper"
+        );
+        assert_eq!(DiarizationConfig::default().helper, default_helper());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_helper_is_under_local_appdata_on_windows() {
+        let h = default_helper();
+        assert!(
+            h.ends_with("hark\\speaker-helper\\speaker-helper.exe"),
+            "{h}"
+        );
+    }
+
+    #[test]
+    fn a_user_set_helper_is_kept() {
+        let c = Config::from_toml("[diarization]\nhelper = \"/opt/h\"").unwrap();
+        assert_eq!(c.diarization.helper, "/opt/h");
     }
 
     #[test]

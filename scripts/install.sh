@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Installs hark (built here, or bundled in a release archive) as a systemd user service and runs `hark doctor`; rerun to upgrade.
-# Downloads the default and VAD models unless --no-models is given. A failed health wait, model pull or doctor run restores the previous binary and unit and exits non-zero.
+# Installs hark (built here, or bundled in a release archive) as a systemd user service and runs `hark doctor`; rerun to upgrade. Downloads the default and VAD models unless --no-models is given.
+# Also copies an archive's speaker-helper/ to ~/.local/lib/speaker-helper (previous kept as .prev); a failed health wait, model pull or doctor run restores the previous binary, unit and helper.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -27,6 +27,10 @@ HEALTH_SECS="${HARK_INSTALL_HEALTH_SECS:-60}"
 # Inside a release archive (no Cargo.toml, hark beside scripts/) the bundled binary is installed, nothing is built.
 if [[ -z "${HARK_INSTALL_BIN:-}" && ! -f Cargo.toml && -x ./hark ]]; then HARK_INSTALL_BIN=./hark; fi
 SRC_BIN="${HARK_INSTALL_BIN:-target/release/hark}"
+# A release archive carries speaker-helper/ beside scripts/; a repo checkout does not.
+HELPER_SRC=""
+if [[ -f speaker-helper/speaker-helper ]]; then HELPER_SRC="$PWD/speaker-helper"; fi
+HELPER_DIR="$HOME/.local/lib/speaker-helper"
 
 tools=(systemctl curl python3)
 [[ -z "${HARK_INSTALL_BIN:-}" ]] && tools+=(cargo cmake glslc ffmpeg)
@@ -51,8 +55,25 @@ place() {
   mv -f "$tmp" "$dst"
 }
 
+# Stages the helper next to its final place, keeps the one in use as .prev and renames the new one into place.
+install_helper() {
+  mkdir -p "$(dirname "$HELPER_DIR")"
+  rm -rf "$HELPER_DIR.new"
+  cp -a "$HELPER_SRC" "$HELPER_DIR.new"
+  chmod +x "$HELPER_DIR.new/speaker-helper"
+  if [[ -e "$HELPER_DIR" ]]; then
+    rm -rf "$HELPER_DIR.prev"
+    mv "$HELPER_DIR" "$HELPER_DIR.prev"
+    had_helper=1
+  fi
+  mv "$HELPER_DIR.new" "$HELPER_DIR"
+  new_helper=1
+}
+
 had_bin=0
 had_unit=0
+had_helper=0
+new_helper=0
 if [[ -e "$BIN" ]]; then place "$BIN" "$BIN.prev" 755; had_bin=1; fi
 if [[ -e "$UNIT" ]]; then place "$UNIT" "$UNIT.prev" 644; had_unit=1; fi
 
@@ -60,6 +81,10 @@ place "$SRC_BIN" "$BIN" 755
 echo "binary: $BIN"
 place scripts/hark.service "$UNIT" 644
 echo "unit: $UNIT"
+if [[ -n "$HELPER_SRC" ]]; then
+  install_helper
+  echo "speaker-helper: $HELPER_DIR"
+fi
 
 if [[ -e "$CONFIG" ]]; then
   echo "config: $CONFIG kept"
@@ -99,6 +124,10 @@ rollback() {
   echo "rolling back to the previous install" >&2
   if (( had_bin )); then place "$BIN.prev" "$BIN" 755; fi
   if (( had_unit )); then place "$UNIT.prev" "$UNIT" 644; fi
+  if (( new_helper )); then
+    rm -rf "$HELPER_DIR"
+    if (( had_helper )); then cp -a "$HELPER_DIR.prev" "$HELPER_DIR"; fi
+  fi
   if (( had_bin )); then
     restart_service || true
     if wait_healthy "$LISTEN"; then

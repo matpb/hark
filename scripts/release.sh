@@ -19,18 +19,23 @@ Prerequisites
     and a notarytool keychain profile (macOS build, signing, notarization and smoke)
   - key-based ssh to a Windows machine with OpenSSH and PowerShell (Windows smoke)
   - for the Windows cross build: cargo-xwin, rustup, clang, clang-cl, lld-link, llvm-dlltool, cmake, glslc
-  - git, zip, tar, rsync, sha256sum, objdump, python3
+  - for the speaker-helper Linux build: podman (Ubuntu 22.04 container with Rust, CMake, the pinned Vulkan SDK); on the Mac: cmake
+  - for the speaker-helper Windows cross build: the same tools as the hark Windows build plus ninja, llvm-lib, llvm-readobj, llvm-nm
+  - git, zip, unzip, tar, rsync, sha256sum, objdump, nm, python3
 
 Required environment (no defaults)
   HARK_RELEASE_MAC_HOST  ssh host of the Mac
   HARK_RELEASE_WIN_HOST  ssh host of the Windows machine
   HARK_RELEASE_WIN_DIR   existing writable directory on the Windows machine, for example C:\Users\you
+  HARK_RELEASE_HELPER_DIR a speaker-helper checkout at exactly the tag pinned in this script (HELPER_TAG), clean, with its
+                         submodules initialised at their recorded commits; its build ships in every archive as speaker-helper/
   HARK_RELEASE_SIGN_IDENTITY  Developer ID Application identity in the Mac's login keychain (macOS signing)
   HARK_RELEASE_NOTARY_PROFILE notarytool keychain profile on the Mac (macOS notarization)
   HARK_RELEASE_KEYCHAIN_PASSWORD, or HARK_RELEASE_ENV_FILE (a dotenv file holding KEYCHAIN_PASSWORD=)
                          login keychain password, piped to the Mac over ssh stdin and never printed
 The macOS binary is signed, notarized and checked with Gatekeeper (quarantined copy accepted, tampered copy rejected)
-on the Mac after the build; these variables are required for --dry-run too.
+on the Mac after the build; these variables are required for --dry-run too. A speaker-helper checkout that does not match
+the tag is an error; in a dry run with HARK_RELEASE_ALLOW_DIRTY=1 it is only a warning.
 HELP
 }
 
@@ -45,6 +50,8 @@ esac
 MAC_HOST="${HARK_RELEASE_MAC_HOST:-}"
 WIN_HOST="${HARK_RELEASE_WIN_HOST:-}"
 WIN_DIR="${HARK_RELEASE_WIN_DIR:-}"
+HELPER_TAG="v0.1.2"
+HELPER_DIR="${HARK_RELEASE_HELPER_DIR:-}"
 LINUX_IMAGE_BASE="debian:12"
 VULKAN_SDK_VERSION="1.4.363.0"
 VULKAN_SDK_URL="https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/linux/vulkansdk-linux-x86_64-$VULKAN_SDK_VERSION.tar.xz"
@@ -62,6 +69,7 @@ log() { echo "== $*"; }
 [[ -n "$MAC_HOST" ]] || die "set HARK_RELEASE_MAC_HOST to the ssh host of an Apple Silicon Mac with Rust installed"
 [[ -n "$WIN_HOST" ]] || die "set HARK_RELEASE_WIN_HOST to the ssh host of the Windows machine used for the smoke test"
 [[ -n "$WIN_DIR" ]] || die "set HARK_RELEASE_WIN_DIR to a writable directory on the Windows machine, for example C:\\Users\\you"
+[[ -n "$HELPER_DIR" ]] || die "set HARK_RELEASE_HELPER_DIR to a speaker-helper checkout at $HELPER_TAG"
 [[ -n "$SIGN_IDENTITY" ]] || die "set HARK_RELEASE_SIGN_IDENTITY to the Developer ID Application identity used to sign the macOS binary"
 [[ -n "$NOTARY_PROFILE" ]] || die "set HARK_RELEASE_NOTARY_PROFILE to the notarytool keychain profile on the Mac"
 if [[ -z "$KP" && -n "${HARK_RELEASE_ENV_FILE:-}" ]]; then
@@ -70,6 +78,7 @@ if [[ -z "$KP" && -n "${HARK_RELEASE_ENV_FILE:-}" ]]; then
   KP="${KP%\"}"; KP="${KP#\"}"; KP="${KP%\'}"; KP="${KP#\'}"
 fi
 [[ -n "$KP" ]] || die "set HARK_RELEASE_KEYCHAIN_PASSWORD or HARK_RELEASE_ENV_FILE (a dotenv with KEYCHAIN_PASSWORD=)"
+source "$root/scripts/release-helper.sh"
 cleanup_mac() {
   if [[ -n "$caffeinate_pid" ]]; then ssh -o BatchMode=yes "$MAC_HOST" "kill $caffeinate_pid" >/dev/null 2>&1 || true; fi
 }
@@ -83,7 +92,7 @@ tag="v$version"
 
 # ---- preflight: refuse before building anything
 log "preflight ($tag$([[ $dry == 1 ]] && echo ', dry run'))"
-for t in git gh podman ssh scp zip tar rsync sha256sum objdump python3; do
+for t in git gh podman ssh scp zip unzip tar rsync sha256sum objdump nm python3; do
   command -v "$t" >/dev/null || die "missing tool $t"
 done
 
@@ -108,6 +117,7 @@ if [[ $dry == 0 ]]; then
   gh release view "$tag" >/dev/null 2>&1 && die "GitHub release $tag already exists"
 fi
 gh auth status >/dev/null 2>&1 || die "gh is not authenticated"
+helper_preflight "$([[ $dry == 1 && "${HARK_RELEASE_ALLOW_DIRTY:-}" == 1 ]] && echo 1 || echo 0)"
 
 src_ref="$commit"
 if (( snapshot )); then src_ref="$(git stash create)"; fi
@@ -207,14 +217,15 @@ EOF
   echo "linux binary needs glibc >= $glibc_max, GLIBCXX ${glibcxx_max:-none}"
   echo "linux NEEDED: $(readelf -d "$work/hark-linux" | grep -o 'Shared library: \[[^]]*\]' | sed 's/Shared library: //' | tr '\n' ' ')"
   local d; d="$(stage_dir x86_64-linux "$work/hark-linux:hark" scripts/install.sh:scripts/install.sh \
-    scripts/hark.service:scripts/hark.service scripts/config.example.toml:scripts/config.example.toml README.md:README.md)"
+    scripts/hark.service:scripts/hark.service scripts/config.example.toml:scripts/config.example.toml README.md:README.md docs/diarization.md:docs/diarization.md)"
+  helper_stage "$d" "$helper_linux_out" linux
   chmod 755 "$d/hark" "$d/scripts/install.sh"
   tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="$commit_time" -C "$work" \
     -czf "$dist/hark-x86_64-linux.tar.gz" "$(basename "$d")"
 }
 
 # ---- macOS: sign, notarize and Gatekeeper-check the built binary on the Mac
-gk_accept=FAIL gk_tamper=FAIL
+gk_accept=FAIL gk_tamper=FAIL gkh_accept=FAIL gkh_tamper=FAIL
 sign_macos() {
   log "macos sign and notarize ($MAC_HOST)"
   local q out
@@ -223,10 +234,22 @@ sign_macos() {
   out="$({ printf '%s\n' "$KP"; cat <<'SIGN'
 set -euo pipefail
 cd ~/hark-release/target/release
-codesign --force --options runtime --timestamp --sign "$1" hark
-codesign --verify --strict --verbose=2 hark
-rm -f /tmp/hark-notary.zip
-ditto -c -k --keepParent hark /tmp/hark-notary.zip
+H=~/hark-release-helper/target/release
+sign() { codesign --force --options runtime --timestamp --sign "$1" "$2" && codesign --verify --strict --verbose=2 "$2"; }
+sign "$1" hark
+n=0
+for f in "$H"/lib/*.dylib; do
+  [ -L "$f" ] && continue
+  sign "$1" "$f"; n=$((n + 1))
+done
+sign "$1" "$H/speaker-helper"
+echo "SIGNED: hark, speaker-helper and $n dylibs"
+rm -rf /tmp/hark-notary-stage /tmp/hark-notary.zip
+mkdir -p /tmp/hark-notary-stage/speaker-helper
+cp hark /tmp/hark-notary-stage/
+cp -a "$H/speaker-helper" "$H/lib" /tmp/hark-notary-stage/speaker-helper/
+ditto -c -k --keepParent /tmp/hark-notary-stage /tmp/hark-notary.zip
+rm -rf /tmp/hark-notary-stage
 res="$(xcrun notarytool submit /tmp/hark-notary.zip --keychain-profile "$2" --wait 2>&1 || true)"
 rm -f /tmp/hark-notary.zip
 echo "$res"
@@ -247,13 +270,44 @@ size="$(stat -f %z "$d/tampered")"
 printf '\0' | dd of="$d/tampered" bs=1 seek=$((size / 2)) conv=notrunc 2>/dev/null
 echo "OK-COPY: $(spctl -a -vv -t install "$d/ok" 2>&1 | tr '\n' ' ')"
 echo "TAMPERED-COPY: $(spctl -a -vv -t install "$d/tampered" 2>&1 | tr '\n' ' ')"
+h=~/hark-release-helper/target/release/speaker-helper
+cp "$h" "$d/hok"; cp "$h" "$d/htampered"
+xattr -w com.apple.quarantine "$q" "$d/hok"; xattr -w com.apple.quarantine "$q" "$d/htampered"
+size="$(stat -f %z "$d/htampered")"
+printf '\0' | dd of="$d/htampered" bs=1 seek=$((size / 2)) conv=notrunc 2>/dev/null
+echo "HELPER-OK-COPY: $(spctl -a -vv -t install "$d/hok" 2>&1 | tr '\n' ' ')"
+echo "HELPER-TAMPERED-COPY: $(spctl -a -vv -t install "$d/htampered" 2>&1 | tr '\n' ' ')"
 rm -rf "$d"
 GK
 )"
   echo "$out"
   grep -E '^OK-COPY:' <<<"$out" | grep -q 'accepted' && grep -E '^OK-COPY:' <<<"$out" | grep -q 'source=Notarized Developer ID' && gk_accept=PASS
   grep -E '^TAMPERED-COPY:' <<<"$out" | grep -qi 'invalid signature' && gk_tamper=PASS
-  [[ $gk_accept == PASS && $gk_tamper == PASS ]] || die "Gatekeeper check failed (accepted=$gk_accept tampered-rejected=$gk_tamper)"
+  grep -E '^HELPER-OK-COPY:' <<<"$out" | grep -q 'accepted' && grep -E '^HELPER-OK-COPY:' <<<"$out" | grep -q 'source=Notarized Developer ID' && gkh_accept=PASS
+  grep -E '^HELPER-TAMPERED-COPY:' <<<"$out" | grep -qi 'invalid signature' && gkh_tamper=PASS
+  [[ $gk_accept == PASS && $gk_tamper == PASS && $gkh_accept == PASS && $gkh_tamper == PASS ]] \
+    || die "Gatekeeper check failed (hark accepted=$gk_accept tampered-rejected=$gk_tamper; speaker-helper accepted=$gkh_accept tampered-rejected=$gkh_tamper)"
+}
+
+# D50 on the Mac: no lm:: or flashlight symbol in the helper or its dylibs (nm piped to c++filt).
+gate_helper_macos() {
+  local out n hits
+  out="$(ssh "$MAC_HOST" 'bash -s' <<'GATE'
+set -u
+cd ~/hark-release-helper/target/release
+n=0; hits=0
+for f in speaker-helper lib/*.dylib; do
+  [ -L "$f" ] && continue
+  n=$((n + 1))
+  c="$(nm "$f" 2>/dev/null | c++filt | grep -c -E 'lm::|flashlight' || true)"
+  hits=$((hits + c))
+done
+echo "GATE $n $hits"
+GATE
+)"
+  read -r _ n hits <<<"$(grep '^GATE ' <<<"$out")"
+  [[ "$n" =~ ^[0-9]+$ && "$hits" =~ ^[0-9]+$ ]] || die "macos helper licence gate produced no count"
+  helper_gate_report macos "$n" "$hits"
 }
 
 # ---- macOS: build on the Air from the exact commit
@@ -264,14 +318,18 @@ build_macos() {
   # target/ is kept between runs so cargo can reuse earlier compiles; everything else is replaced.
   git archive "$src_ref" | ssh "$MAC_HOST" 'mkdir -p ~/hark-release && cd ~/hark-release && find . -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + && tar -x -C ~/hark-release'
   ssh "$MAC_HOST" 'bash -lc "cd ~/hark-release && cargo build --release --features metal --locked"'
+  build_helper_macos_remote
+  gate_helper_macos
   sign_macos
   scp -q "$MAC_HOST:hark-release/target/release/hark" "$work/hark-macos"
+  fetch_helper_macos
   local lc; lc="$(ssh "$MAC_HOST" 'bash -lc "otool -l ~/hark-release/target/release/hark"' || true)"
   macos_min="$(awk '/LC_BUILD_VERSION/ { f=1 } f && /minos/ { print $2; exit }' <<<"$lc")"
   [[ -n "$macos_min" ]] || die "could not read the macOS minimum from the binary"
   echo "macos binary minos $macos_min"
   local d; d="$(stage_dir aarch64-macos "$work/hark-macos:hark" scripts/install-macos.sh:scripts/install-macos.sh \
-    scripts/macos/com.matpb.hark.plist:scripts/macos/com.matpb.hark.plist scripts/config.example.toml:scripts/config.example.toml README.md:README.md)"
+    scripts/macos/com.matpb.hark.plist:scripts/macos/com.matpb.hark.plist scripts/config.example.toml:scripts/config.example.toml README.md:README.md docs/diarization.md:docs/diarization.md)"
+  helper_stage "$d" "$helper_macos_out" macos
   chmod 755 "$d/hark" "$d/scripts/install-macos.sh"
   tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="$commit_time" -C "$work" \
     -czf "$dist/hark-aarch64-macos.tar.gz" "$(basename "$d")"
@@ -287,12 +345,15 @@ build_windows() {
   check_glslc "windows" "$root/target/x86_64-pc-windows-msvc/release/build"
   [[ "$(git rev-parse HEAD)" == "$commit" ]] || die "HEAD moved during the build"
   local d; d="$(stage_dir x86_64-windows "$exe:hark.exe" scripts/install-windows.ps1:scripts/install-windows.ps1 \
-    scripts/config.example.toml:scripts/config.example.toml README.md:README.md)"
+    scripts/config.example.toml:scripts/config.example.toml README.md:README.md docs/diarization.md:docs/diarization.md)"
+  helper_stage "$d" "$helper_windows_out" windows
   (cd "$work" && TZ=UTC zip -qr -X "$dist/hark-x86_64-windows.zip" "$(basename "$d")")
 }
 
+build_helper_linux
 build_linux
 build_macos
+build_helper_windows
 build_windows
 
 (cd "$dist" && sha256sum hark-x86_64-linux.tar.gz hark-aarch64-macos.tar.gz hark-x86_64-windows.zip > SHA256SUMS)
@@ -334,17 +395,25 @@ if [ -n "$resp" ]; then echo "SERVE: /health 200: ${resp##*$'\n'}"; rm -rf "$tmp
 echo "SERVE: no 200 from /health"; cat "$tmp/serve.log"; exit 1
 SMOKE
 
+helper_smoke="$(helper_smoke_script)"
+
 log "linux smoke ($SMOKE_IMAGE)"
-smoke_out="$(podman run --rm --security-opt label=disable -v "$dist:/d:ro" -v "$serve_smoke:/serve-smoke.sh:ro" "$SMOKE_IMAGE" bash -c '
+smoke_out="$(podman run --rm --security-opt label=disable -v "$dist:/d:ro" -v "$serve_smoke:/serve-smoke.sh:ro" -v "$helper_smoke:/helper-smoke.sh:ro" "$SMOKE_IMAGE" bash -c '
   set -u
   mkdir /t && tar -xzf /d/hark-x86_64-linux.tar.gz -C /t && cd /t/hark-*/
-  [ -f scripts/install.sh ] && [ -f scripts/hark.service ] && [ -f scripts/config.example.toml ] && [ -f README.md ] && [ -f LICENSE ] && [ -f THIRD_PARTY_LICENSES.md ] || { echo "archive layout wrong"; exit 3; }
+  [ -f scripts/install.sh ] && [ -f scripts/hark.service ] && [ -f scripts/config.example.toml ] && [ -f README.md ] && [ -f LICENSE ] && [ -f THIRD_PARTY_LICENSES.md ] && [ -x speaker-helper/speaker-helper ] && [ -d speaker-helper/lib ] || { echo "archive layout wrong"; exit 3; }
   if ./hark --version; then echo "BARE: runs with nothing installed"
   else
     echo "BARE: fails with nothing installed: $(ldd ./hark | grep "not found" | tr "\n" " ")"
     apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends libvulkan1 >/dev/null || exit 4
     ./hark --version && echo "WITH libvulkan1: ok"
   fi
+  if ldd speaker-helper/speaker-helper | grep -q "not found"; then
+    apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends libvulkan1 >/dev/null || exit 4
+  fi
+  if ldd speaker-helper/speaker-helper | grep "not found"; then echo "HELPER: ldd reports missing libraries"; exit 5; fi
+  echo "HELPER: ldd shows no missing library"
+  bash /helper-smoke.sh "$PWD" || exit 5
   bash /serve-smoke.sh "$PWD"
 ' 2>&1)" && smoke_linux=PASS || true
 echo "$smoke_out"
@@ -352,10 +421,12 @@ linux_needs="$(grep -E '^(BARE|WITH)' <<<"$smoke_out" | tr '\n' ';')"
 
 log "macos smoke ($MAC_HOST)"
 scp -q "$dist/hark-aarch64-macos.tar.gz" "$MAC_HOST:hark-release/smoke.tgz"
-if mac_out="$(ssh "$MAC_HOST" 'cd ~/hark-release && rm -rf smoke && mkdir smoke && tar -xzf smoke.tgz -C smoke && cd smoke/hark-*/ && test -f scripts/install-macos.sh && test -f scripts/macos/com.matpb.hark.plist && test -f LICENSE && test -f THIRD_PARTY_LICENSES.md && ./hark --version && bash -s -- "$PWD"' < "$serve_smoke" 2>&1)"; then
+if mac_out="$(ssh "$MAC_HOST" 'cd ~/hark-release && rm -rf smoke && mkdir smoke && tar -xzf smoke.tgz -C smoke && cd smoke/hark-*/ && test -f scripts/install-macos.sh && test -f scripts/macos/com.matpb.hark.plist && test -f LICENSE && test -f THIRD_PARTY_LICENSES.md && ./hark --version && bash -s -- "$PWD"' < "$serve_smoke" 2>&1)" \
+  && mac_helper_out="$(ssh "$MAC_HOST" 'cd ~/hark-release/smoke/hark-*/ && bash -s -- "$PWD"' < "$helper_smoke" 2>&1)"; then
   smoke_macos=PASS
 fi
 echo "$mac_out"
+echo "${mac_helper_out:-HELPER: macos smoke did not run}"
 
 log "windows smoke ($WIN_HOST)"
 if (( win_ok )); then
@@ -376,6 +447,26 @@ try {
   $exe = Join-Path $root "hark.exe"
   & $exe --version
   if ($LASTEXITCODE -ne 0) { throw "hark.exe exited with $LASTEXITCODE" }
+
+  $hdir = Join-Path $root "speaker-helper"
+  foreach ($f in @("speaker-helper.exe", "LICENSE", "THIRD_PARTY_NOTICES.md") + @(@HELPER_DLLS@)) {
+    if (-not (Test-Path (Join-Path $hdir $f))) { throw "missing speaker-helper\$f in archive" }
+  }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = Join-Path $hdir "speaker-helper.exe"
+  $psi.Arguments = "--protocol 1"
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $hp = [System.Diagnostics.Process]::Start($psi)
+  $hp.StandardInput.Close()
+  $first = $hp.StandardOutput.ReadLine()
+  if (-not $hp.WaitForExit(30000)) { $hp.Kill(); throw "speaker-helper.exe did not exit" }
+  if ($hp.ExitCode -ne 2) { throw "speaker-helper.exe exited with $($hp.ExitCode), expected 2" }
+  if ($first -notmatch '"type":"error"') { throw "speaker-helper.exe first stdout line is not an error line: $first" }
+  Write-Host "HELPER: exit 2, $first"
 
   $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
   $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
@@ -410,6 +501,7 @@ try {
 if ($failed) { exit 1 }
 PS1
   sed -i "s|@WIN_DIR@|${WIN_DIR//\\/\\\\}|" "$ps1"
+  sed -i "s|@HELPER_DLLS@|$(sed "s/.*/'&'/" "$helper_windows_out/shipped-dlls.txt" | paste -sd, -)|" "$ps1"
   scp -q "$dist/hark-x86_64-windows.zip" "$WIN_HOST:$win_scp_dir/hark-release-smoke.zip"
   scp -q "$ps1" "$WIN_HOST:$win_scp_dir/hark-release-smoke.ps1"
   if win_out="$(ssh "$WIN_HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File $WIN_DIR\\hark-release-smoke.ps1" 2>&1)"; then
@@ -436,6 +528,8 @@ Commit: \`$commit\`
 - \`hark-x86_64-windows.zip\`: Windows x86_64
 - \`SHA256SUMS\`: checksums of the three archives (\`sha256sum -c SHA256SUMS\`)
 
+Every archive also holds \`speaker-helper/\`: speaker-helper $HELPER_TAG, the optional diarization helper (its binary, \`lib/\` or DLLs, \`LICENSE\`, \`THIRD_PARTY_NOTICES.md\` and the third-party notices it names).
+
 ## Requirements
 
 - Linux: x86_64, glibc $glibc_max or newer, libstdc++ with GLIBCXX $glibcxx_max or newer, the Vulkan loader (\`libvulkan1\`) and a Vulkan driver (or set \`engine.device = "cpu"\`), \`ffmpeg\` on the PATH, systemd, \`curl\` and \`python3\` for the installer.
@@ -449,6 +543,10 @@ Every archive holds the binary, the installer, \`scripts/config.example.toml\`, 
 - Linux: \`tar -xzf hark-x86_64-linux.tar.gz && cd hark-x86_64-linux && scripts/install.sh\` (per-user systemd service, runs \`hark doctor\`).
 - macOS: \`tar -xzf hark-aarch64-macos.tar.gz && cd hark-aarch64-macos && scripts/install-macos.sh\` (per-user LaunchAgent).
 - Windows: extract the zip, then in PowerShell from the extracted folder: \`powershell -ExecutionPolicy Bypass -File scripts\\install-windows.ps1\` (per-user Scheduled Task).
+
+The installers also copy \`speaker-helper/\` to \`~/.local/lib/speaker-helper\` (\`%LOCALAPPDATA%\\hark\\speaker-helper\` on Windows), keeping the previous one as \`.prev\`. They never change the config.
+
+Speaker diarization (optional): see docs/diarization.md
 EOF
 
 # ---- final gate
@@ -457,6 +555,13 @@ for a in "x86_64-linux.tar.gz" "aarch64-macos.tar.gz" "x86_64-windows.zip"; do
   [[ -s "$dist/hark-$a" ]] || { echo "missing asset hark-$a" >&2; fail=1; }
   grep -q "hark-$a\$" "$dist/SHA256SUMS" || { echo "SHA256SUMS lacks $a" >&2; fail=1; }
 done
+for a in "x86_64-linux.tar.gz" "aarch64-macos.tar.gz"; do
+  listing="$(tar -tzf "$dist/hark-$a")"
+  grep -qE '^[^/]+/speaker-helper/speaker-helper$' <<<"$listing" || { echo "hark-$a lacks speaker-helper/speaker-helper" >&2; fail=1; }
+  grep -qE '^[^/]+/speaker-helper/lib/' <<<"$listing" || { echo "hark-$a lacks speaker-helper/lib/" >&2; fail=1; }
+done
+listing="$(unzip -Z1 "$dist/hark-x86_64-windows.zip")"
+grep -qE '^[^/]+/speaker-helper/speaker-helper\.exe$' <<<"$listing" || { echo "windows zip lacks speaker-helper.exe" >&2; fail=1; }
 [[ $smoke_linux == PASS && $smoke_macos == PASS ]] || fail=1
 if [[ $smoke_windows != PASS && ! ( $dry == 1 && $smoke_windows == SKIPPED ) ]]; then fail=1; fi
 
@@ -469,6 +574,8 @@ echo "linux:   glibc >= $glibc_max, GLIBCXX $glibcxx_max"
 echo "macos:   minos $macos_min"
 echo "smoke:   linux=$smoke_linux macos=$smoke_macos windows=$smoke_windows"
 echo "macos signing: notarization=Accepted gatekeeper_quarantined_copy=$gk_accept tampered_copy_rejected=$gk_tamper"
+echo "speaker-helper: $HELPER_TAG, gatekeeper_quarantined_copy=$gkh_accept tampered_copy_rejected=$gkh_tamper"
+echo "licence gate (D50, lm:: or flashlight symbols / binaries checked): $helper_license_hits"
 echo "linux needs: $linux_needs"
 echo "notes:   $notes"
 

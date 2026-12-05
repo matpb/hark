@@ -1,4 +1,4 @@
-# Installs hark as a per-user Scheduled Task "hark" (no admin) and downloads the default and VAD models unless -NoModels is given.
+# Installs hark as a per-user Scheduled Task "hark" (no admin), speaker-helper from a release archive, and downloads the default and VAD models unless -NoModels is given.
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 [-Binary target\release\hark.exe] [-NoModels]
 param([string]$Binary = "", [switch]$NoModels)
 $ErrorActionPreference = "Stop"
@@ -23,6 +23,28 @@ if ($existing) {
 }
 Copy-Item -Force $Binary $exe
 Write-Host "binary: $exe"
+
+# A release archive holds speaker-helper beside scripts; it goes to %LOCALAPPDATA%\hark\speaker-helper with the previous one kept as .prev. The config is not touched.
+$helperSrc = Join-Path $PSScriptRoot "..\speaker-helper"
+if (Test-Path (Join-Path $helperSrc "speaker-helper.exe")) {
+    $helperDir = Join-Path $env:LOCALAPPDATA "hark\speaker-helper"
+    $helperNew = "$helperDir.new"
+    $helperPrev = "$helperDir.prev"
+    if (Test-Path $helperNew) { Remove-Item -Recurse -Force $helperNew }
+    Copy-Item -Recurse -Force $helperSrc $helperNew
+    $hadHelper = Test-Path $helperDir
+    try {
+        if ($hadHelper) {
+            if (Test-Path $helperPrev) { Remove-Item -Recurse -Force $helperPrev }
+            Move-Item $helperDir $helperPrev
+        }
+        Move-Item $helperNew $helperDir
+    } catch {
+        if ($hadHelper -and (Test-Path $helperPrev) -and -not (Test-Path $helperDir)) { Move-Item $helperPrev $helperDir }
+        throw "could not install speaker-helper to $helperDir (is it running? close it and rerun): $_"
+    }
+    Write-Host "speaker-helper: $helperDir"
+}
 
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $log = Join-Path $env:LOCALAPPDATA "hark\hark.log"

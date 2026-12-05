@@ -345,7 +345,7 @@ impl Diarizer {
         }
         let reserve = self.reserve_mib(status);
         let device = if cfg.device == "auto" {
-            status.device.name.clone()
+            helper_auto_device(&status.device.name)
         } else {
             cfg.device.clone()
         };
@@ -608,7 +608,7 @@ impl Diarizer {
             ("cpu".to_string(), Some("hark_degraded"))
         } else {
             let d = if cfg.device == "auto" {
-                status.device.name.clone()
+                helper_auto_device(&status.device.name)
             } else {
                 cfg.device.clone()
             };
@@ -1106,6 +1106,15 @@ fn parse_slot_turns(v: &Value) -> Option<SlotTurns> {
         duration: v["duration"].as_f64()?,
         turns,
     })
+}
+
+/// hark's Metal name ("Metal (Apple M4)") is not a helper device description, so macOS lets the helper pick its GPU.
+fn helper_auto_device(hark_device: &str) -> String {
+    if cfg!(target_os = "macos") && hark_device != "cpu" {
+        "auto".into()
+    } else {
+        hark_device.into()
+    }
 }
 
 fn limit_err() -> DiarError {

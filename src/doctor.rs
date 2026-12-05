@@ -2,8 +2,8 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -451,6 +451,166 @@ fn check_models(cfg: &Config, registry: &Registry, all: bool) -> Vec<(String, Ve
     out
 }
 
+/// How one `<helper> --protocol 1` probe ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperProbe {
+    Exited {
+        code: Option<i32>,
+        /// `code` of the JSON error object on the first stdout line, when there is one.
+        error_code: Option<String>,
+        stderr_first_line: String,
+    },
+    TimedOut,
+    CannotStart(String),
+}
+
+/// The helper given no model must exit 2 with a JSON usage error; anything else means it cannot run here.
+pub fn helper_verdict(path: &Path, probe: &HelperProbe) -> Verdict {
+    match probe {
+        HelperProbe::Exited {
+            code: Some(2),
+            error_code: Some(_),
+            ..
+        } => Verdict::Ok(format!("{} starts", path.display())),
+        HelperProbe::Exited {
+            code,
+            stderr_first_line,
+            ..
+        } => {
+            let status = code.map_or("no exit code (signal)".to_string(), |c| format!("exit {c}"));
+            Verdict::Fail(format!(
+                "{} did not start cleanly: {status}; stderr: {stderr_first_line}",
+                path.display()
+            ))
+        }
+        HelperProbe::TimedOut => Verdict::Fail(format!(
+            "{} did not answer within 10 s and was killed",
+            path.display()
+        )),
+        HelperProbe::CannotStart(e) => {
+            Verdict::Fail(format!("{} cannot be run: {e}", path.display()))
+        }
+    }
+}
+
+fn first_line_cut(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn error_code_of(stdout: &[u8]) -> Option<String> {
+    let line = String::from_utf8_lossy(stdout);
+    let v: serde_json::Value = serde_json::from_str(line.lines().next()?).ok()?;
+    (v.get("type")?.as_str()? == "error").then(|| v["code"].as_str().unwrap_or("").to_string())
+}
+
+/// Runs `<helper> --protocol 1` with no model (it exits 2 with a usage error), killing it after `limit`.
+pub fn probe_helper(path: &Path, limit: Duration) -> HelperProbe {
+    let mut child = match Command::new(path)
+        .args(["--protocol", "1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return HelperProbe::CannotStart(e.to_string()),
+    };
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HelperProbe::TimedOut;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return HelperProbe::CannotStart(e.to_string()),
+        }
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.by_ref().take(1 << 16).read_to_end(&mut out);
+    }
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.by_ref().take(1 << 16).read_to_end(&mut err);
+    }
+    HelperProbe::Exited {
+        code: status.code(),
+        error_code: error_code_of(&out),
+        stderr_first_line: first_line_cut(&err),
+    }
+}
+
+pub fn helper_missing_verdict(path: &Path) -> Verdict {
+    Verdict::Fail(format!(
+        "speaker helper not found at {}; install hark from a release archive, or set [diarization] helper",
+        path.display()
+    ))
+}
+
+pub fn diar_model_verdict(id: &str, installed: bool) -> Verdict {
+    if installed {
+        Verdict::Ok(format!("{id} is installed"))
+    } else {
+        Verdict::Fail(format!("{id} is not installed; run: hark models pull {id}"))
+    }
+}
+
+pub fn voiceprint_model_verdict(id: &str, installed: bool) -> Verdict {
+    if installed {
+        Verdict::Ok(format!("{id} is installed"))
+    } else {
+        Verdict::Warn(format!(
+            "{id} is not installed, voiceprints are unavailable; run: hark models pull {id}"
+        ))
+    }
+}
+
+fn check_diarization(cfg: &Config, registry: &Registry) -> Vec<(String, Verdict)> {
+    let d = &cfg.diarization;
+    if !d.enabled {
+        return vec![(
+            "diarization".into(),
+            Verdict::Ok(
+                "off; to turn it on set enabled = true under [diarization] (see docs/diarization.md)"
+                    .into(),
+            ),
+        )];
+    }
+    let helper = expand_tilde(&d.helper);
+    let helper_v = if helper.is_file() {
+        helper_verdict(&helper, &probe_helper(&helper, Duration::from_secs(10)))
+    } else {
+        helper_missing_verdict(&helper)
+    };
+    let installed = |id: &str| {
+        registry
+            .lookup_catalog(id)
+            .ok()
+            .and_then(|e| registry.locate(e))
+            .is_some()
+    };
+    vec![
+        ("diarization helper".into(), helper_v),
+        (
+            "diarization model".into(),
+            diar_model_verdict(&d.model, installed(&d.model)),
+        ),
+        (
+            "voiceprint model".into(),
+            voiceprint_model_verdict(&d.voiceprint_model, installed(&d.voiceprint_model)),
+        ),
+    ]
+}
+
 fn report(name: &str, v: &Verdict, failed: &mut bool) {
     if matches!(v, Verdict::Fail(_)) {
         *failed = true;
@@ -484,6 +644,10 @@ pub fn run_doctor(config: Option<PathBuf>, all: bool) -> i32 {
 
     let registry = Registry::from_config(&cfg);
     for (name, v) in check_models(&cfg, &registry, all) {
+        report(&name, &v, &mut failed);
+    }
+
+    for (name, v) in check_diarization(&cfg, &registry) {
         report(&name, &v, &mut failed);
     }
 
@@ -704,5 +868,123 @@ mod tests {
     fn unit_show_ignores_unknown_lines() {
         let u = parse_unit_show("Foo=bar\nnoequals\nLoadState=loaded\n");
         assert_eq!(u.load_state, "loaded");
+    }
+
+    #[test]
+    fn helper_verdicts() {
+        let p = Path::new("/h");
+        let usage = HelperProbe::Exited {
+            code: Some(2),
+            error_code: Some("usage".into()),
+            stderr_first_line: String::new(),
+        };
+        assert!(matches!(helper_verdict(p, &usage), Verdict::Ok(m) if m.contains("starts")));
+        let loader = HelperProbe::Exited {
+            code: Some(127),
+            error_code: None,
+            stderr_first_line: "libfoo.so: cannot open".into(),
+        };
+        assert!(matches!(
+            helper_verdict(p, &loader),
+            Verdict::Fail(m) if m.contains("exit 127") && m.contains("libfoo")
+        ));
+        let no_json = HelperProbe::Exited {
+            code: Some(2),
+            error_code: None,
+            stderr_first_line: String::new(),
+        };
+        assert!(matches!(helper_verdict(p, &no_json), Verdict::Fail(_)));
+        let signal = HelperProbe::Exited {
+            code: None,
+            error_code: None,
+            stderr_first_line: String::new(),
+        };
+        assert!(matches!(helper_verdict(p, &signal), Verdict::Fail(m) if m.contains("signal")));
+        assert!(matches!(
+            helper_verdict(p, &HelperProbe::TimedOut),
+            Verdict::Fail(m) if m.contains("10 s")
+        ));
+        assert!(matches!(
+            helper_missing_verdict(p),
+            Verdict::Fail(m) if m.contains("/h") && m.contains("release archive")
+        ));
+    }
+
+    #[test]
+    fn model_verdicts_fail_for_diarizer_and_warn_for_voiceprints() {
+        assert!(matches!(
+            diar_model_verdict("nemotron3-diar", true),
+            Verdict::Ok(_)
+        ));
+        assert!(matches!(
+            diar_model_verdict("nemotron3-diar", false),
+            Verdict::Fail(m) if m.contains("hark models pull nemotron3-diar")
+        ));
+        assert!(matches!(
+            voiceprint_model_verdict("t", true),
+            Verdict::Ok(_)
+        ));
+        assert!(matches!(
+            voiceprint_model_verdict("t", false),
+            Verdict::Warn(m) if m.contains("hark models pull t")
+        ));
+    }
+
+    #[test]
+    fn disabled_diarization_is_one_ok_line() {
+        let cfg = Config::default();
+        let registry = Registry::from_config(&cfg);
+        let lines = check_diarization(&cfg, &registry);
+        assert_eq!(lines.len(), 1);
+        assert!(matches!(&lines[0].1, Verdict::Ok(m) if m.contains("docs/diarization.md")));
+    }
+
+    #[test]
+    fn error_code_reads_the_first_json_line_only() {
+        assert_eq!(
+            error_code_of(b"{\"type\":\"error\",\"code\":\"usage\"}\nmore"),
+            Some("usage".into())
+        );
+        assert_eq!(error_code_of(b"{\"type\":\"ready\"}"), None);
+        assert_eq!(error_code_of(b"not json"), None);
+        assert_eq!(first_line_cut("x".repeat(300).as_bytes()).len(), 200);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_runs_a_script_and_kills_a_hanging_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hark-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let good = write(
+            "good",
+            "#!/bin/sh\necho '{\"type\":\"error\",\"code\":\"usage\"}'\necho oops >&2\nexit 2\n",
+        );
+        let probe = probe_helper(&good, Duration::from_secs(5));
+        assert!(
+            matches!(&probe, HelperProbe::Exited { code: Some(2), error_code: Some(c), .. } if c == "usage")
+        );
+        assert!(matches!(helper_verdict(&good, &probe), Verdict::Ok(_)));
+        let bad = write("bad", "#!/bin/sh\necho 'loader broke' >&2\nexit 127\n");
+        assert!(matches!(
+            probe_helper(&bad, Duration::from_secs(5)),
+            HelperProbe::Exited { code: Some(127), stderr_first_line, .. } if stderr_first_line == "loader broke"
+        ));
+        let hang = write("hang", "#!/bin/sh\nexec sleep 30\n");
+        assert_eq!(
+            probe_helper(&hang, Duration::from_millis(300)),
+            HelperProbe::TimedOut
+        );
+        assert!(matches!(
+            probe_helper(&dir.join("nope"), Duration::from_secs(1)),
+            HelperProbe::CannotStart(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

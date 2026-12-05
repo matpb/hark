@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs hark as a per-user LaunchAgent (com.matpb.hark); expects a built binary, rerun to upgrade.
-# Touches only ~/.local/bin/hark and ~/Library/LaunchAgents/com.matpb.hark.plist, plus the models it downloads unless --no-models is given.
+# Touches only ~/.local/bin/hark, ~/.local/lib/speaker-helper (from a release archive, previous kept as .prev) and ~/Library/LaunchAgents/com.matpb.hark.plist, plus the models it downloads unless --no-models is given.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,6 +25,10 @@ LABEL="com.matpb.hark"
 # Inside a release archive (no Cargo.toml, hark beside scripts/) the bundled binary is installed.
 if [[ -z "${HARK_INSTALL_BIN:-}" && ! -f Cargo.toml && -x ./hark ]]; then HARK_INSTALL_BIN=./hark; fi
 SRC_BIN="${HARK_INSTALL_BIN:-target/release/hark}"
+# A release archive carries speaker-helper/ beside scripts/; a repo checkout does not.
+HELPER_SRC=""
+if [[ -f speaker-helper/speaker-helper ]]; then HELPER_SRC="$PWD/speaker-helper"; fi
+HELPER_DIR="$HOME/.local/lib/speaker-helper"
 BIN_DIR="$HOME/.local/bin"
 AGENT_DIR="$HOME/Library/LaunchAgents"
 PLIST="$AGENT_DIR/$LABEL.plist"
@@ -40,6 +44,21 @@ mv -f "$tmp" "$BIN_DIR/hark"
 # Downloaded binaries carry a quarantine flag that makes Gatekeeper refuse them.
 xattr -d com.apple.quarantine "$BIN_DIR/hark" 2>/dev/null || true
 echo "binary: $BIN_DIR/hark"
+
+# Same swap as the Linux installer: stage, keep the previous one as .prev, rename into place; the config is not touched.
+if [[ -n "$HELPER_SRC" ]]; then
+  mkdir -p "$(dirname "$HELPER_DIR")"
+  rm -rf "$HELPER_DIR.new"
+  cp -a "$HELPER_SRC" "$HELPER_DIR.new"
+  chmod +x "$HELPER_DIR.new/speaker-helper"
+  xattr -dr com.apple.quarantine "$HELPER_DIR.new" 2>/dev/null || true
+  if [[ -e "$HELPER_DIR" ]]; then
+    rm -rf "$HELPER_DIR.prev"
+    mv "$HELPER_DIR" "$HELPER_DIR.prev"
+  fi
+  mv "$HELPER_DIR.new" "$HELPER_DIR"
+  echo "speaker-helper: $HELPER_DIR"
+fi
 
 sed "s|@HOME@|$HOME|g" scripts/macos/$LABEL.plist > "$PLIST"
 chmod 644 "$PLIST"

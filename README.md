@@ -17,6 +17,8 @@ scripts/install.sh
 curl http://127.0.0.1:8797/v1/audio/transcriptions -F file=@memo.m4a -F model=whisper-1
 ```
 
+Speaker labels are optional; see [docs/diarization.md](docs/diarization.md).
+
 macOS (Apple Silicon):
 
 ```
@@ -56,7 +58,7 @@ Everywhere: `ffmpeg` on the PATH (it decodes every input except plain WAV). Buil
 
 ## Install from a release
 
-Download the archive for your OS from https://github.com/matpb/hark/releases, plus `SHA256SUMS`, and compare the archive's SHA-256 with its line in `SHA256SUMS` (`sha256sum <file>` on Linux, `shasum -a 256 <file>` on macOS, `Get-FileHash <file>` on Windows). Each archive holds the binary, the installer in `scripts/`, `scripts/config.example.toml`, this README, `LICENSE` and `THIRD_PARTY_LICENSES.md`. The macOS binary is Developer ID signed and notarized by Apple; the Windows binary is unsigned (see [Code signing](#code-signing)).
+Download the archive for your OS from https://github.com/matpb/hark/releases, plus `SHA256SUMS`, and compare the archive's SHA-256 with its line in `SHA256SUMS` (`sha256sum <file>` on Linux, `shasum -a 256 <file>` on macOS, `Get-FileHash <file>` on Windows). Each archive holds the binary, the installer in `scripts/`, `scripts/config.example.toml`, this README, `LICENSE` and `THIRD_PARTY_LICENSES.md`. The archive also holds `speaker-helper/` (the diarization helper with its `LICENSE` and notices), which the installer copies to the path in [docs/diarization.md](docs/diarization.md); it stays unused until diarization is enabled. The macOS binary is Developer ID signed and notarized by Apple; the Windows binary is unsigned (see [Code signing](#code-signing)).
 
 ### Linux
 
@@ -66,7 +68,7 @@ cd hark-x86_64-linux
 scripts/install.sh
 ```
 
-The installer copies the binary to `~/.local/bin/hark` (add that directory to your PATH), writes `~/.config/systemd/user/hark.service` and, only when it does not exist, a commented `~/.config/hark/config.toml`, then enables and restarts the service, waits up to 60 s for `/health`, downloads the models (see [Get the models](#get-the-models)) and runs `hark doctor`. The previous binary and unit are kept as `.prev` files; if the health wait, the model download or `hark doctor` fails, the installer restores them and exits non-zero. It refuses to run as root. To keep the service running without a login session, run `loginctl enable-linger $USER`. To upgrade, extract the new archive and run `scripts/install.sh` again; your config is kept and running jobs resume from their last finished chunk.
+The installer copies the binary to `~/.local/bin/hark` (add that directory to your PATH), writes `~/.config/systemd/user/hark.service` and, only when it does not exist, a commented `~/.config/hark/config.toml`, then enables and restarts the service, waits up to 60 s for `/health`, downloads the models (see [Get the models](#get-the-models)) and runs `hark doctor`. It copies the speaker helper to `~/.local/lib/speaker-helper/`. The previous binary and unit are kept as `.prev` files; if the health wait, the model download or `hark doctor` fails, the installer restores them and exits non-zero. It refuses to run as root. To keep the service running without a login session, run `loginctl enable-linger $USER`. To upgrade, extract the new archive and run `scripts/install.sh` again; your config is kept and running jobs resume from their last finished chunk.
 
 ### macOS
 
@@ -76,7 +78,7 @@ cd hark-aarch64-macos
 scripts/install-macos.sh
 ```
 
-The installer copies the binary to `~/.local/bin/hark`, clears any quarantine flag, writes `~/Library/LaunchAgents/com.matpb.hark.plist` and loads it (it starts at login and restarts if it dies). It waits for `/health` and downloads the models. It does not write a config file; defaults work, and `scripts/config.example.toml` is a commented starting point. The binary is signed and notarized by Apple.
+The installer copies the binary to `~/.local/bin/hark`, clears any quarantine flag, writes `~/Library/LaunchAgents/com.matpb.hark.plist` and loads it (it starts at login and restarts if it dies). It waits for `/health` and downloads the models. It does not write a config file; defaults work, and `scripts/config.example.toml` is a commented starting point. It copies the speaker helper to `~/.local/lib/speaker-helper/`. The binary is signed and notarized by Apple.
 
 ### Windows
 
@@ -86,7 +88,7 @@ Extract the zip (right-click, Extract All, or `Expand-Archive`), then in PowerSh
 powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 ```
 
-The installer copies `hark.exe` to `%LOCALAPPDATA%\hark\bin\hark.exe`, registers a per-user Scheduled Task named `hark` (it starts at logon with no console window and restarts on failure) and starts it, then waits for `/health` and downloads the models. No administrator rights are needed. The binary directory is not added to your PATH; run `& "$env:LOCALAPPDATA\hark\bin\hark.exe"` for the CLI, or add the directory to your PATH. Logs go to `%LOCALAPPDATA%\hark\hark.log` (see [Logs](#logs)). Like macOS, the installer writes no config file.
+The installer copies `hark.exe` to `%LOCALAPPDATA%\hark\bin\hark.exe`, registers a per-user Scheduled Task named `hark` (it starts at logon with no console window and restarts on failure) and starts it, then waits for `/health` and downloads the models. No administrator rights are needed. The binary directory is not added to your PATH; run `& "$env:LOCALAPPDATA\hark\bin\hark.exe"` for the CLI, or add the directory to your PATH. Logs go to `%LOCALAPPDATA%\hark\hark.log` (see [Logs](#logs)). Like macOS, the installer writes no config file. It copies the speaker helper to `%LOCALAPPDATA%\hark\speaker-helper\`.
 
 ### Get the models
 
@@ -353,12 +355,12 @@ All need the bearer key when one is set.
 
 ### Speaker diarization (optional, live sessions, file passes and voiceprints)
 
-Off by default: a live session holds about 1 GB of VRAM. hark never links the engine; it runs the external `speaker-helper` program (protocol 1) as a child process. Enable it with `hark serve --diarization` or in the config, then fetch the models with `hark models pull nemotron3-diar` and `hark models pull titanet-large-192`.
+Off by default: a live session holds about 1 GB of VRAM. hark never links the engine; it runs the external `speaker-helper` program (protocol 1) as a child process. Setup, step by step: [docs/diarization.md](docs/diarization.md).
 
 ```toml
 [diarization]
 enabled = false                 # `hark serve --diarization` sets it true
-helper = "~/.local/lib/speaker-helper/speaker-helper"
+helper = "~/.local/lib/speaker-helper/speaker-helper"   # Windows default: %LOCALAPPDATA%\hark\speaker-helper\speaker-helper.exe
 model = "nemotron3-diar"        # catalog id, looked up in models.dir
 voiceprint_model = "titanet-large-192"
 device = "auto"                 # auto: hark's own GPU; "cpu"; or an exact device description
@@ -414,7 +416,7 @@ Errors use OpenAI's envelope: `{"error": {"message", "type", "param", "code"}}`.
 | `hark jobs submit <file> [--model --language --format --vocabulary --keyword]` | Submit a job. Files under `jobs.path_roots` are sent by path, others are uploaded. |
 | `hark jobs list [--status s]` / `get <id>` / `result <id> [--format f]` / `cancel <id>` | Inspect and control jobs. |
 | `hark status` | Readable `/hark/v1/status`. |
-| `hark doctor [--all]` | Health checks, one line each; exits non-zero on any FAIL. `--all` also verifies the SHA-256 of every installed model. |
+| `hark doctor [--all]` | Health checks, one line each (with diarization enabled, also the speaker helper and its models, see [docs/diarization.md](docs/diarization.md)); exits non-zero on any FAIL. `--all` also verifies the SHA-256 of every installed model. |
 
 Set `RUST_LOG=debug` (a systemd drop-in, the plist's `EnvironmentVariables`, or the task's environment) for more detail.
 
