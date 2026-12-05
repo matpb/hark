@@ -355,6 +355,23 @@ async fn transcriptions_diarized_json_has_speakers_on_a_real_meeting() {
     eprintln!("speakers: {speakers:?}, {} segments", segments.len());
     assert!(speakers.len() >= 2, "speakers: {speakers:?}");
     assert_eq!(got["text"], plain["text"], "top-level text equals json's");
+    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = segments
+        .iter()
+        .map(|s| s["text"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(norm(&joined), norm(got["text"].as_str().unwrap()));
+    for s in segments {
+        let mut run = 0;
+        for c in s["text"].as_str().unwrap().chars() {
+            run = if c.is_alphabetic() { run + 1 } else { 0 };
+            assert!(run < 25, "words run together in {s}");
+        }
+    }
+    for s in segments.iter().take(3) {
+        eprintln!("segment: {s}");
+    }
     // Free the whisper context before the process exits; teardown at exit can crash.
     engine.unload_model("large-v3-turbo").unwrap();
     drop(app);

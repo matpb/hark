@@ -140,11 +140,14 @@ pub struct SpokenWord {
     pub start: f64,
     pub end: f64,
     pub letter: String,
+    /// Byte offset of the word in its segment's text; `None` when any word of the segment was not found.
+    pub at: Option<usize>,
 }
 
 /// The words of one whisper segment; `from_words` is false when the segment had none and stands in as one word.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpokenSegment {
+    pub text: String,
     pub words: Vec<SpokenWord>,
     pub from_words: bool,
 }
@@ -209,11 +212,20 @@ pub fn attribute(t: &Transcription, turns: &[Turn]) -> Option<Spoken> {
                     start,
                     end,
                     letter,
+                    at: None,
                 })
                 .collect(),
             from_words,
+            text: String::new(),
         })
         .collect();
+    let mut segments: Vec<SpokenSegment> = segments;
+    for (seg, src) in segments.iter_mut().zip(&t.segments) {
+        seg.text = src.text.clone();
+        if seg.from_words {
+            locate_words(seg);
+        }
+    }
     Some(Spoken { segments })
 }
 
@@ -238,6 +250,25 @@ impl Spoken {
     }
 }
 
+/// Finds each word in the segment text, forward and case-sensitive; sets `at` only when every word is found.
+fn locate_words(seg: &mut SpokenSegment) {
+    let mut pos = 0;
+    let mut found = Vec::with_capacity(seg.words.len());
+    for w in &seg.words {
+        let word = w.text.trim();
+        match seg.text.get(pos..).and_then(|rest| rest.find(word)) {
+            Some(i) => {
+                found.push(pos + i);
+                pos += i + word.len();
+            }
+            None => return,
+        }
+    }
+    for (w, at) in seg.words.iter_mut().zip(found) {
+        w.at = Some(at);
+    }
+}
+
 /// A maximal run of consecutive words with one speaker.
 struct Run {
     letter: String,
@@ -246,36 +277,65 @@ struct Run {
     text: String,
 }
 
-fn runs<'a>(words: impl Iterator<Item = &'a SpokenWord>) -> Vec<Run> {
-    let mut out: Vec<Run> = Vec::new();
-    for w in words {
-        match out.last_mut() {
-            Some(r) if r.letter == w.letter => {
-                r.end = w.end;
-                r.text.push_str(&w.text);
-            }
-            _ => out.push(Run {
+/// The runs of one whisper segment. Text comes from the segment's own text, so punctuation and spacing stay.
+fn runs_of(seg: &SpokenSegment) -> Vec<Run> {
+    if !seg.from_words {
+        return seg
+            .words
+            .first()
+            .map(|w| Run {
                 letter: w.letter.clone(),
                 start: w.start,
                 end: w.end,
-                text: w.text.clone(),
-            }),
+                text: seg.text.trim().to_string(),
+            })
+            .into_iter()
+            .filter(|r| !r.text.is_empty())
+            .collect();
+    }
+    let located = seg.words.iter().all(|w| w.at.is_some());
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for (i, w) in seg.words.iter().enumerate() {
+        match groups.last_mut() {
+            Some((first, last)) if seg.words[*first].letter == w.letter => *last = i,
+            _ => groups.push((i, i)),
         }
     }
-    for r in &mut out {
-        r.text = r.text.trim().to_string();
+    let mut out = Vec::new();
+    for (g, &(first, last)) in groups.iter().enumerate() {
+        let text = if located {
+            let from = seg.words[first].at.unwrap_or(0);
+            let to = groups
+                .get(g + 1)
+                .and_then(|&(next, _)| seg.words[next].at)
+                .unwrap_or(seg.text.len());
+            seg.text
+                .get(from..to)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        } else {
+            seg.words[first..=last]
+                .iter()
+                .map(|w| w.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if !text.is_empty() {
+            out.push(Run {
+                letter: seg.words[first].letter.clone(),
+                start: seg.words[first].start,
+                end: seg.words[last].end,
+                text,
+            });
+        }
     }
-    out.retain(|r| !r.text.is_empty());
     out
 }
 
-/// Speaker runs, one list per whisper segment: a run never spans two segments.
+/// Speaker runs of the whole transcript: a run never spans two segments.
 fn segment_runs(spoken: &Spoken) -> Vec<Run> {
-    spoken
-        .segments
-        .iter()
-        .flat_map(|s| runs(s.words.iter()))
-        .collect()
+    spoken.segments.iter().flat_map(runs_of).collect()
 }
 
 fn run_cues(runs: &[Run], sep: char) -> String {
@@ -306,11 +366,21 @@ pub fn render_vtt_speakers(spoken: &Spoken) -> String {
     format!("WEBVTT\n\n{}", run_cues(&segment_runs(spoken), '.'))
 }
 
-/// One `A: text` line per run of consecutive words with the same letter, across segments.
+/// One `A: text` line per run of same-speaker words; a run continuing into the next segment joins with one space.
 pub fn render_text_speakers(spoken: &Spoken) -> String {
-    runs(spoken.segments.iter().flat_map(|s| s.words.iter()))
+    let mut lines: Vec<(String, String)> = Vec::new();
+    for r in segment_runs(spoken) {
+        match lines.last_mut() {
+            Some((letter, text)) if *letter == r.letter => {
+                text.push(' ');
+                text.push_str(&r.text);
+            }
+            _ => lines.push((r.letter, r.text)),
+        }
+    }
+    lines
         .iter()
-        .map(|r| format!("{}: {}", r.letter, r.text))
+        .map(|(l, t)| format!("{l}: {t}"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -506,6 +576,109 @@ mod tests {
         assert_eq!(v["segments"][0]["temperature"], 0.2);
         assert_eq!(v["usage"]["seconds"], 1.0);
         assert_eq!(v["segments"][0]["seek"], 0);
+    }
+
+    fn trimmed_word(w: &str, start: f64, end: f64) -> Word {
+        Word {
+            word: w.into(),
+            start,
+            end,
+        }
+    }
+
+    fn turn(slot: u8, start_ms: i64, end_ms: i64) -> Turn {
+        Turn {
+            slot,
+            start_ms,
+            end_ms,
+        }
+    }
+
+    /// Whisper's real shape: words are trimmed and carry no punctuation, the segment text does.
+    fn speaker_sample(second_words: Vec<Word>) -> Spoken {
+        let mut a = seg(0, 0.0, 3.5, " Are we, we're not allowed. Yes.");
+        a.words = vec![
+            trimmed_word("Are", 0.0, 0.5),
+            trimmed_word("we", 0.5, 1.0),
+            trimmed_word("we're", 1.0, 1.5),
+            trimmed_word("not", 1.5, 2.0),
+            trimmed_word("allowed", 2.0, 2.5),
+            trimmed_word("Yes", 3.0, 3.5),
+        ];
+        let mut b = seg(1, 4.0, 5.0, " And more, please.");
+        b.words = second_words;
+        let t = Transcription {
+            segments: vec![a, b],
+            ..Default::default()
+        };
+        attribute(&t, &[turn(0, 0, 2_600), turn(1, 2_600, 6_000)]).unwrap()
+    }
+
+    fn second_words() -> Vec<Word> {
+        vec![
+            trimmed_word("And", 4.0, 4.3),
+            trimmed_word("more", 4.3, 4.6),
+            trimmed_word("please", 4.6, 5.0),
+        ]
+    }
+
+    #[test]
+    fn runs_keep_the_punctuation_and_spacing_of_the_segment_text() {
+        let sp = speaker_sample(second_words());
+        let t = Transcription::default();
+        let d = serde_json::to_value(diarized_json(&t, 6.0, Some(&sp))).unwrap();
+        let texts: Vec<&str> = d["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            ["Are we, we're not allowed.", "Yes.", "And more, please."]
+        );
+        let speakers: Vec<&str> = d["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["speaker"].as_str().unwrap())
+            .collect();
+        assert_eq!(speakers, ["A", "B", "B"]);
+        assert_eq!(
+            render_srt_speakers(&sp),
+            "1\n00:00:00,000 --> 00:00:02,500\nA: Are we, we're not allowed.\n\n2\n00:00:03,000 --> 00:00:03,500\nB: Yes.\n\n3\n00:00:04,000 --> 00:00:05,000\nB: And more, please.\n\n"
+        );
+        assert_eq!(
+            render_vtt_speakers(&sp),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:02.500\n<v A>Are we, we're not allowed.\n\n00:00:03.000 --> 00:00:03.500\n<v B>Yes.\n\n00:00:04.000 --> 00:00:05.000\n<v B>And more, please.\n\n"
+        );
+        assert_eq!(
+            render_text_speakers(&sp),
+            "A: Are we, we're not allowed.\nB: Yes. And more, please."
+        );
+    }
+
+    #[test]
+    fn a_word_missing_from_the_segment_text_falls_back_to_single_spaces() {
+        let mut words = second_words();
+        words[1] = trimmed_word("moar", 4.3, 4.6);
+        let sp = speaker_sample(words);
+        assert_eq!(
+            render_text_speakers(&sp),
+            "A: Are we, we're not allowed.\nB: Yes. And moar please"
+        );
+    }
+
+    #[test]
+    fn a_segment_without_words_keeps_its_trimmed_text() {
+        let mut a = seg(0, 0.0, 2.0, "  Hello, world.  ");
+        a.words.clear();
+        let t = Transcription {
+            segments: vec![a],
+            ..Default::default()
+        };
+        let sp = attribute(&t, &[turn(0, 0, 2_000)]).unwrap();
+        assert_eq!(render_text_speakers(&sp), "A: Hello, world.");
     }
 
     #[test]
