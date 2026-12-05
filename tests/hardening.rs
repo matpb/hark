@@ -46,6 +46,7 @@ fn job_json(id: &str, status: &str) -> String {
             vad: None,
             granularities: Vec::new(),
             response_format: None,
+            diarize: false,
         },
         hark::jobs::Source::Path { path: "/x".into() },
         1,

@@ -332,8 +332,10 @@ async fn serve(config: Option<PathBuf>, diarization: bool) -> anyhow::Result<()>
     }
     let engine = Arc::new(WhisperEngine::from_config(&cfg, &registry));
     let cfg = Arc::new(cfg);
+    let diarizer = Arc::new(hark::diarize::Diarizer::new(cfg.clone(), registry.clone()));
     let jobs = JobManager::open(cfg.clone(), registry.clone(), engine.clone())
         .context("opening the jobs directory")?;
+    jobs.set_diarizer(diarizer, tokio::runtime::Handle::current());
     let vocabulary = Arc::new(VocabularyStore::new(&cfg.vocabulary));
     let _reloader = vocabulary
         .spawn_watcher(path, cfg.clone())

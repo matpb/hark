@@ -8,8 +8,8 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::{
-    ApiError, AppState, Form, Format, ParsedRequest, internal, parse_format, plain, read_form,
-    validate_fields, validate_granularities,
+    ApiError, AppState, Form, Format, ParsedRequest, internal, parse_format_for, parse_x_diarize,
+    plain, read_form, render_speakers, speaker_error, validate_fields_for, validate_granularities,
 };
 use crate::format;
 use crate::jobs::{
@@ -167,6 +167,10 @@ fn form_from_json(body: &[u8]) -> Result<(Form, Option<String>), ApiError> {
         x_priority: text("x_priority")?,
         x_vad: text("x_vad")?,
         x_vocabulary: text("x_vocabulary")?,
+        x_diarize: text("x_diarize")?,
+        x_embeddings: obj
+            .contains_key("x_embeddings")
+            .then(|| text("x_embeddings").ok().flatten().unwrap_or_default()),
         ..Form::default()
     };
     for key in ["timestamp_granularities", "timestamp_granularities[]"] {
@@ -214,6 +218,7 @@ fn job_options(
     state: &AppState,
     req: &ParsedRequest,
     raw_format: Option<&str>,
+    diarize: bool,
 ) -> Result<JobOptions, ApiError> {
     let vocabulary = state
         .vocabulary
@@ -236,7 +241,39 @@ fn job_options(
             .map(str::trim)
             .filter(|f| !f.is_empty())
             .map(str::to_string),
+        diarize,
     })
+}
+
+/// Voiceprints are not part of jobs (D30): the field is refused whatever its value.
+fn refuse_embeddings(form: &Form) -> Result<(), ApiError> {
+    if form.x_embeddings.is_some() {
+        return Err(ApiError::invalid(
+            "x_embeddings",
+            "invalid_value",
+            "voiceprints are not available on jobs; use POST /hark/v1/diarize or the session routes",
+        ));
+    }
+    Ok(())
+}
+
+/// The param that asked for speakers on submit, after the checks that need no audio.
+fn check_speakers(state: &AppState, param: Option<&'static str>) -> Result<bool, ApiError> {
+    let Some(param) = param else {
+        return Ok(false);
+    };
+    state
+        .diarizer
+        .file_ready(false)
+        .map_err(|e| speaker_error(e, param))?;
+    if state.jobs.diarizer().is_none() {
+        return Err(ApiError::invalid(
+            param,
+            "diarizer_not_installed",
+            "the speaker helper is not available to the jobs runner",
+        ));
+    }
+    Ok(true)
 }
 
 pub(super) async fn submit(State(state): State<AppState>, req: Request) -> Response {
@@ -317,8 +354,16 @@ async fn submit_inner(state: &AppState, req: Request) -> Result<Value, ApiError>
     };
     let raw_format = form.response_format.clone();
     form.file = None;
-    let parsed = validate_fields(form)?;
-    let options = job_options(state, &parsed, raw_format.as_deref())?;
+    refuse_embeddings(&form)?;
+    let x_diarize = parse_x_diarize(form.x_diarize.as_deref())?;
+    let parsed = validate_fields_for(form, true)?;
+    let asked = if parsed.format == Format::DiarizedJson {
+        Some("response_format")
+    } else {
+        x_diarize.then_some("x_diarize")
+    };
+    let diarize = check_speakers(state, asked)?;
+    let options = job_options(state, &parsed, raw_format.as_deref(), diarize)?;
     let id = new_job_id().map_err(|e| job_error(e, ""))?;
     let source = match input {
         Input::Path(raw) => {
@@ -450,10 +495,12 @@ pub(super) async fn result(
 ) -> Result<Response, ApiError> {
     checked_id(&id)?;
     let mut raw_format = None;
+    let mut raw_diarize = None;
     let mut granularities = Vec::new();
     for (k, v) in parse_query(req.uri().query().unwrap_or("")) {
         match k.as_str() {
             "response_format" => raw_format = Some(v),
+            "x_diarize" => raw_diarize = Some(v),
             "timestamp_granularities[]" | "timestamp_granularities" => granularities.push(v),
             _ => {}
         }
@@ -468,9 +515,62 @@ pub(super) async fn result(
     if granularities.is_empty() {
         granularities = rec.options.granularities.clone();
     }
-    let fmt = parse_format(raw_format.as_deref())?;
+    let fmt = parse_format_for(raw_format.as_deref(), true)?;
+    let x_diarize = match raw_diarize.as_deref() {
+        None => None,
+        Some(v) => Some(parse_x_diarize(Some(v))?),
+    };
     validate_granularities(&granularities, fmt)?;
-    Ok(render(&stored, fmt, &granularities))
+    let by_format = fmt == Format::DiarizedJson;
+    let param = if by_format {
+        "response_format"
+    } else {
+        "x_diarize"
+    };
+    if !rec.options.diarize {
+        if by_format || x_diarize == Some(true) {
+            return Err(ApiError::invalid(
+                param,
+                "diarization_not_requested",
+                "this job was submitted without speakers; submit it with x_diarize=true",
+            ));
+        }
+        return Ok(render(&stored, fmt, &granularities));
+    }
+    if !by_format && x_diarize == Some(false) {
+        return Ok(render(&stored, fmt, &granularities));
+    }
+    let failed = |detail: &str| {
+        ApiError::invalid(
+            param,
+            "diarization_failed",
+            format!("speakers are not available for this job: {detail}"),
+        )
+    };
+    match rec.diarization.as_ref() {
+        Some(d) if d.status == jobs::DiarState::Succeeded => {}
+        Some(d) => {
+            return Err(failed(
+                d.error.as_deref().unwrap_or("the pass did not finish"),
+            ));
+        }
+        None => return Err(failed("no speaker pass was recorded")),
+    }
+    let jobs = state.jobs.clone();
+    let target = id.clone();
+    let turns = tokio::task::spawn_blocking(move || jobs.diarization(&target))
+        .await
+        .map_err(internal)?
+        .map_err(|_| failed("the stored speaker turns are gone"))?
+        .join_turns();
+    let t = stored.transcription();
+    let spoken = format::attribute(&t, &turns);
+    Ok(render_speakers(
+        (fmt, stored.temperature, &granularities),
+        &t,
+        stored.duration,
+        spoken.as_ref(),
+    ))
 }
 
 fn render(stored: &StoredResult, fmt: Format, granularities: &[String]) -> Response {

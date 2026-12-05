@@ -276,6 +276,11 @@ fn build_app_with_whisper(tag: &str) -> (axum::Router, std::path::PathBuf, Arc<W
     let engine = Arc::new(WhisperEngine::from_config(&cfg, &registry));
     let cfg = Arc::new(cfg);
     let jobs = JobManager::open(cfg.clone(), registry.clone(), engine.clone()).unwrap();
+    jobs.set_diarizer(
+        Arc::new(hark::diarize::Diarizer::new(cfg.clone(), registry.clone())),
+        tokio::runtime::Handle::current(),
+    );
+    jobs.start();
     let app = router(AppState::new(
         cfg.clone(),
         registry,
@@ -318,27 +323,8 @@ fn transcription_request(wav: &[u8], format: &str) -> Request<Body> {
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn transcriptions_diarized_json_has_speakers_on_a_real_meeting() {
-    if !std::env::var("HARK_DIAR_TESTS").is_ok_and(|v| v == "1") {
-        eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
-        return;
-    }
-    let _gate = GATE.lock().await;
-    let (app, dir, engine) = build_app_with_whisper("transcribe");
-    let all = hark::audio::decode_wav(&std::fs::read(env("HARK_DIAR_WAV")).unwrap()).unwrap();
-    let wav = float_wav(&all[..all.len().min(120 * 16_000)]);
-
-    let started = std::time::Instant::now();
-    let (st, got) = call(&app, transcription_request(&wav, "diarized_json")).await;
-    eprintln!(
-        "POST /v1/audio/transcriptions diarized_json on 120 s: {:.2} s wall",
-        started.elapsed().as_secs_f64()
-    );
-    assert_eq!(st, StatusCode::OK, "{got}");
-    let (st, plain) = call(&app, transcription_request(&wav, "json")).await;
-    assert_eq!(st, StatusCode::OK, "{plain}");
-
+/// The segment checks every diarized transcript must pass: shape, order, two speakers, text equal to the plain one.
+fn check_diarized(got: &Value, plain: &Value) {
     let segments = got["segments"].as_array().expect("segments");
     assert!(!segments.is_empty(), "no segments");
     let mut speakers = BTreeSet::new();
@@ -372,7 +358,100 @@ async fn transcriptions_diarized_json_has_speakers_on_a_real_meeting() {
     for s in segments.iter().take(3) {
         eprintln!("segment: {s}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transcriptions_diarized_json_has_speakers_on_a_real_meeting() {
+    if !std::env::var("HARK_DIAR_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
+        return;
+    }
+    let _gate = GATE.lock().await;
+    let (app, dir, engine) = build_app_with_whisper("transcribe");
+    let all = hark::audio::decode_wav(&std::fs::read(env("HARK_DIAR_WAV")).unwrap()).unwrap();
+    let wav = float_wav(&all[..all.len().min(120 * 16_000)]);
+
+    let started = std::time::Instant::now();
+    let (st, got) = call(&app, transcription_request(&wav, "diarized_json")).await;
+    eprintln!(
+        "POST /v1/audio/transcriptions diarized_json on 120 s: {:.2} s wall",
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(st, StatusCode::OK, "{got}");
+    let (st, plain) = call(&app, transcription_request(&wav, "json")).await;
+    assert_eq!(st, StatusCode::OK, "{plain}");
+
+    check_diarized(&got, &plain);
     // Free the whisper context before the process exits; teardown at exit can crash.
+    engine.unload_model("large-v3-turbo").unwrap();
+    drop(app);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_with_x_diarize_comes_back_with_speakers_and_stores_its_turns() {
+    if !std::env::var("HARK_DIAR_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
+        return;
+    }
+    let _gate = GATE.lock().await;
+    let (app, dir, engine) = build_app_with_whisper("job");
+    let all = hark::audio::decode_wav(&std::fs::read(env("HARK_DIAR_WAV")).unwrap()).unwrap();
+    let wav = float_wav(&all[..all.len().min(120 * 16_000)]);
+
+    let b = "live-job-boundary";
+    let mut body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o-transcribe-diarize\r\n--{b}\r\nContent-Disposition: form-data; name=\"x_diarize\"\r\n\r\ntrue\r\n--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&wav);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    let req = Request::post("/hark/v1/jobs")
+        .header("content-type", format!("multipart/form-data; boundary={b}"))
+        .body(Body::from(body))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (st, sub) = call(&app, req).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{sub}");
+    let id = sub["id"].as_str().unwrap().to_string();
+    let get = |uri: String| Request::get(uri).body(Body::empty()).unwrap();
+    let mut view = Value::Null;
+    while started.elapsed() < std::time::Duration::from_secs(900) {
+        let (_, v) = call(&app, get(format!("/hark/v1/jobs/{id}"))).await;
+        assert_ne!(v["status"], "failed", "{v}");
+        if v["status"] == "succeeded" {
+            view = v;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    eprintln!(
+        "job with x_diarize on 120 s: {:.2} s wall, diarization {}",
+        started.elapsed().as_secs_f64(),
+        view["diarization"]
+    );
+    assert_eq!(view["status"], "succeeded", "{view}");
+    assert_eq!(view["diarization"]["status"], "succeeded", "{view}");
+    assert!(dir.join("jobs").join(&id).join("diarization.json").exists());
+
+    let (st, got) = call(
+        &app,
+        get(format!(
+            "/hark/v1/jobs/{id}/result?response_format=diarized_json"
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{got}");
+    let (st, plain) = call(
+        &app,
+        get(format!(
+            "/hark/v1/jobs/{id}/result?response_format=json&x_diarize=false"
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{plain}");
+    check_diarized(&got, &plain);
     engine.unload_model("large-v3-turbo").unwrap();
     drop(app);
     drop(engine);

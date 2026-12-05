@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::audio::{self, DecodeLimits, SAMPLE_RATE};
 use crate::config::{Config, expand_tilde};
+use crate::diarize::{DiarError, Diarizer, SlotTurns};
 use crate::engine::{DecodeOptions, JobChunk, ModelRef, Transcriber};
 use crate::models::Registry;
 use crate::pipeline::{self, Segment, Span, Transcription};
@@ -78,6 +79,9 @@ pub struct JobOptions {
     pub vad: Option<bool>,
     pub granularities: Vec<String>,
     pub response_format: Option<String>,
+    /// Speakers asked for; absent in job.json written before they existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diarize: bool,
 }
 
 impl JobOptions {
@@ -90,6 +94,92 @@ impl JobOptions {
             temperature: self.temperature,
             vad: self.vad,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiarState {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// The `diarization` object of a job asked to carry speakers; never turns, vectors or file names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiarStatus {
+    pub status: DiarState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speakers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl DiarStatus {
+    fn of(status: DiarState) -> DiarStatus {
+        DiarStatus {
+            status,
+            speakers: None,
+            error: None,
+        }
+    }
+
+    fn failed(code: &str) -> DiarStatus {
+        DiarStatus {
+            error: Some(code.to_string()),
+            ..DiarStatus::of(DiarState::Failed)
+        }
+    }
+}
+
+/// One turn of `diarization.json`, in milliseconds of the decoded audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTurn {
+    pub slot: u8,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// The speaker turns of one job, written once when the pass succeeds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredDiarization {
+    pub duration: f64,
+    pub turns: Vec<StoredTurn>,
+}
+
+impl StoredDiarization {
+    fn from_slots(s: &crate::diarize::SlotTurns) -> StoredDiarization {
+        StoredDiarization {
+            duration: s.duration,
+            turns: s
+                .turns
+                .iter()
+                .map(|t| StoredTurn {
+                    slot: t.slot,
+                    start_ms: t.start_ms,
+                    end_ms: t.end_ms,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn join_turns(&self) -> Vec<crate::speaker_join::Turn> {
+        self.turns
+            .iter()
+            .map(|t| crate::speaker_join::Turn {
+                slot: t.slot,
+                start_ms: t.start_ms,
+                end_ms: t.end_ms,
+            })
+            .collect()
+    }
+
+    fn speakers(&self) -> usize {
+        let mut slots: Vec<u8> = self.turns.iter().map(|t| t.slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots.len()
     }
 }
 
@@ -119,11 +209,14 @@ pub struct JobRecord {
     /// Language pinned by the first chunk with text.
     pub language: Option<String>,
     pub resumed_from_chunk: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diarization: Option<DiarStatus>,
 }
 
 impl JobRecord {
     pub fn new(id: String, options: JobOptions, source: Source, now_ms: u64) -> JobRecord {
         JobRecord {
+            diarization: options.diarize.then(|| DiarStatus::of(DiarState::Pending)),
             id,
             status: Status::Queued,
             progress: 0.0,
@@ -143,7 +236,7 @@ impl JobRecord {
 
     pub fn view(&self) -> Value {
         let at = |ms: Option<u64>| ms.map(|m| rfc3339_utc(m / 1000));
-        json!({
+        let mut v = json!({
             "id": self.id,
             "status": self.status,
             "progress": self.progress,
@@ -154,7 +247,11 @@ impl JobRecord {
             "finished_at": at(self.finished_ms),
             "error": self.error,
             "resumed_from_chunk": self.resumed_from_chunk,
-        })
+        });
+        if let Some(d) = &self.diarization {
+            v["diarization"] = json!(d);
+        }
+        v
     }
 }
 
@@ -453,6 +550,20 @@ impl JobStore {
         serde_json::from_slice(&bytes).map_err(std::io::Error::other)
     }
 
+    fn diarization_path(&self, id: &str) -> PathBuf {
+        self.job_dir(id).join("diarization.json")
+    }
+
+    pub fn write_diarization(&self, id: &str, d: &StoredDiarization) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(d).map_err(std::io::Error::other)?;
+        atomic_write(&self.diarization_path(id), &bytes)
+    }
+
+    pub fn read_diarization(&self, id: &str) -> std::io::Result<StoredDiarization> {
+        let bytes = std::fs::read(self.diarization_path(id))?;
+        serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+    }
+
     pub fn delete(&self, id: &str) {
         if valid_job_id(id) {
             let _ = std::fs::remove_dir_all(self.job_dir(id));
@@ -504,8 +615,27 @@ enum Stop {
     Failed(String),
 }
 
+/// The shared diarizer and the runtime its passes run on.
+struct DiarCtx {
+    diarizer: Arc<Diarizer>,
+    rt: tokio::runtime::Handle,
+}
+
+/// A diarization pass running on the runtime; aborted when dropped so a halted job leaves no queued pass.
+struct Pass {
+    handle: tokio::task::JoinHandle<Result<SlotTurns, DiarError>>,
+    rt: tokio::runtime::Handle,
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 pub struct JobManager {
     store: JobStore,
+    diar: Mutex<Option<DiarCtx>>,
     cfg: Arc<Config>,
     registry: Arc<Registry>,
     engine: Arc<dyn Transcriber>,
@@ -527,6 +657,7 @@ impl JobManager {
         let (wake, rx) = mpsc::channel();
         let mgr = Arc::new(JobManager {
             store,
+            diar: Mutex::new(None),
             cfg,
             registry,
             engine,
@@ -542,6 +673,24 @@ impl JobManager {
         mgr.recover();
         mgr.sweep_expired(now_ms());
         Ok(mgr)
+    }
+
+    /// Hands the manager the shared diarizer and the runtime for its passes; call before `start`.
+    pub fn set_diarizer(&self, diarizer: Arc<Diarizer>, rt: tokio::runtime::Handle) {
+        *self.diar.lock().unwrap_or_else(|p| p.into_inner()) = Some(DiarCtx { diarizer, rt });
+    }
+
+    pub fn diarizer(&self) -> Option<Arc<Diarizer>> {
+        self.diar
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|c| c.diarizer.clone())
+    }
+
+    /// The stored speaker turns of a job; an error when the pass has not succeeded.
+    pub fn diarization(&self, id: &str) -> std::io::Result<StoredDiarization> {
+        self.store.read_diarization(id)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -840,6 +989,11 @@ impl JobManager {
                     r.status = Status::Failed;
                     r.error = Some(message);
                     r.finished_ms = Some(now_ms());
+                    if r.diarization.as_ref().is_some_and(|d| {
+                        matches!(d.status, DiarState::Pending | DiarState::Running)
+                    }) {
+                        r.diarization = Some(DiarStatus::failed("job_failed"));
+                    }
                 }) {
                     self.store.remove_audio(id);
                     self.store
@@ -893,6 +1047,7 @@ impl JobManager {
         }
 
         let audio = Arc::new(samples);
+        let mut pass = self.begin_diarization(id, &rec, &audio);
         let opts = Arc::new(rec.options.decode_options());
         let plan: Vec<[usize; 2]> = match rec.chunks.clone() {
             Some(p) => p,
@@ -931,6 +1086,7 @@ impl JobManager {
             if self.halted(cancel) {
                 return Err(Stop::Halted);
             }
+            self.settle_diarization(id, &mut pass, false, cancel)?;
             let used = rec.options.language.clone().or_else(|| pinned.clone());
             let chunk = JobChunk {
                 job_id: id.to_string(),
@@ -981,6 +1137,7 @@ impl JobManager {
         self.store
             .write_result(id, &result)
             .map_err(|e| fail("could not store the result", &e))?;
+        self.settle_diarization(id, &mut pass, true, cancel)?;
         if !self.update_running(id, |r| {
             r.status = Status::Succeeded;
             r.progress = 1.0;
@@ -990,6 +1147,93 @@ impl JobManager {
         }
         self.store.remove_audio(id);
         Ok(())
+    }
+
+    /// Starts the speaker pass over the whole decoded audio unless it is already stored or failed.
+    fn begin_diarization(&self, id: &str, rec: &JobRecord, audio: &Arc<Vec<f32>>) -> Option<Pass> {
+        if !rec.options.diarize {
+            return None;
+        }
+        if let Ok(done) = self.store.read_diarization(id) {
+            let speakers = done.speakers();
+            self.update_running(id, |r| {
+                r.diarization = Some(DiarStatus {
+                    speakers: Some(speakers),
+                    ..DiarStatus::of(DiarState::Succeeded)
+                })
+            });
+            return None;
+        }
+        if rec
+            .diarization
+            .as_ref()
+            .is_some_and(|d| d.status == DiarState::Failed)
+        {
+            return None;
+        }
+        let ctx = self.diar.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(ctx) = ctx.as_ref() else {
+            drop(ctx);
+            self.update_running(id, |r| {
+                r.diarization = Some(DiarStatus::failed("diarizer_not_installed"))
+            });
+            return None;
+        };
+        let diarizer = ctx.diarizer.clone();
+        let rt = ctx.rt.clone();
+        let samples = audio.clone();
+        let status = self.engine.status();
+        let handle = rt.spawn(async move { diarizer.diarize_slots(samples, &status).await });
+        self.update_running(id, |r| {
+            r.diarization = Some(DiarStatus::of(DiarState::Running))
+        });
+        Some(Pass { handle, rt })
+    }
+
+    /// Stores the pass's turns and records its outcome once it has finished; with `wait` it blocks for that.
+    /// A failed pass never fails the job.
+    fn settle_diarization(
+        &self,
+        id: &str,
+        pass: &mut Option<Pass>,
+        wait: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(), Stop> {
+        let Some(p) = pass.as_mut() else {
+            return Ok(());
+        };
+        while !p.handle.is_finished() {
+            if !wait {
+                return Ok(());
+            }
+            if self.halted(cancel) {
+                return Err(Stop::Halted);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut p = pass.take().expect("checked above");
+        let outcome = match p.rt.block_on(&mut p.handle) {
+            Ok(Ok(slots)) => {
+                let stored = StoredDiarization::from_slots(&slots);
+                match self.store.write_diarization(id, &stored) {
+                    Ok(()) => DiarStatus {
+                        speakers: Some(stored.speakers()),
+                        ..DiarStatus::of(DiarState::Succeeded)
+                    },
+                    Err(e) => {
+                        tracing::warn!(job = %id, error = %e, "could not store the speaker turns");
+                        DiarStatus::failed("diarization_failed")
+                    }
+                }
+            }
+            Ok(Err(e)) => DiarStatus::failed(e.code),
+            Err(_) => DiarStatus::failed("diarization_failed"),
+        };
+        if self.update_running(id, |r| r.diarization = Some(outcome)) {
+            Ok(())
+        } else {
+            Err(Stop::Halted)
+        }
     }
 
     fn decode_source(&self, rec: &JobRecord, cancel: &AtomicBool) -> Result<Vec<f32>, Stop> {
@@ -1076,7 +1320,33 @@ mod tests {
             vad: None,
             granularities: Vec::new(),
             response_format: None,
+            diarize: false,
         }
+    }
+
+    #[test]
+    fn old_job_json_loads_and_a_job_without_speakers_keeps_its_view() {
+        let rec = JobRecord::new(
+            "job_aaaaaaaaaaaaaaaa".into(),
+            opts(),
+            Source::Path { path: "/a".into() },
+            1,
+        );
+        let mut stored: Value = serde_json::to_value(&rec).unwrap();
+        assert!(stored.get("diarization").is_none());
+        assert!(stored["options"].get("diarize").is_none());
+        assert!(rec.view().get("diarization").is_none());
+        stored["options"].as_object_mut().unwrap().remove("diarize");
+        let back: JobRecord = serde_json::from_value(stored).unwrap();
+        assert!(!back.options.diarize && back.diarization.is_none());
+
+        let mut with = rec.clone();
+        with.options.diarize = true;
+        with.diarization = Some(DiarStatus::failed("diarization_failed"));
+        assert_eq!(
+            with.view()["diarization"],
+            json!({"status": "failed", "error": "diarization_failed"})
+        );
     }
 
     fn seg(id: usize, start: f64, end: f64, text: &str) -> Segment {

@@ -67,10 +67,12 @@ impl AppState {
         let uploads = Arc::new(tokio::sync::Semaphore::new(
             config.server.max_concurrent_uploads,
         ));
-        let diarizer = Arc::new(crate::diarize::Diarizer::new(
-            config.clone(),
-            registry.clone(),
-        ));
+        let diarizer = jobs.diarizer().unwrap_or_else(|| {
+            Arc::new(crate::diarize::Diarizer::new(
+                config.clone(),
+                registry.clone(),
+            ))
+        });
         AppState {
             config,
             registry,
@@ -419,6 +421,8 @@ struct Form {
     x_vad: Option<String>,
     x_vocabulary: Option<String>,
     x_diarize: Option<String>,
+    /// Present on any value; only the jobs route refuses it.
+    x_embeddings: Option<String>,
 }
 
 async fn text_field(field: &mut Field<'_>) -> Result<String, ApiError> {
@@ -499,6 +503,7 @@ async fn read_form(mut mp: Multipart, state: &AppState) -> Result<Form, ApiError
             "x_vad" => form.x_vad = Some(text_field(&mut field).await?),
             "x_vocabulary" => form.x_vocabulary = Some(text_field(&mut field).await?),
             "x_diarize" => form.x_diarize = Some(text_field(&mut field).await?),
+            "x_embeddings" => form.x_embeddings = Some(text_field(&mut field).await?),
             // stream is accepted; unknown fields are ignored.
             _ => {}
         }
@@ -566,11 +571,6 @@ fn validate(mut form: Form) -> Result<ParsedRequest, ApiError> {
     Ok(req)
 }
 
-/// The formats of the jobs routes: `diarized_json` is a synchronous-route format.
-fn parse_format(raw: Option<&str>) -> Result<Format, ApiError> {
-    parse_format_for(raw, false)
-}
-
 fn parse_format_for(raw: Option<&str>, diarized: bool) -> Result<Format, ApiError> {
     Ok(match raw.map(str::trim) {
         Some("diarized_json") if diarized => Format::DiarizedJson,
@@ -622,11 +622,7 @@ fn validate_granularities(granularities: &[String], format: Format) -> Result<()
     Ok(())
 }
 
-/// Every field check except the file; `audio` comes back empty.
-fn validate_fields(form: Form) -> Result<ParsedRequest, ApiError> {
-    validate_fields_for(form, false)
-}
-
+/// Every field check except the file (`audio` comes back empty); `diarized` admits `diarized_json`.
 fn validate_fields_for(form: Form, diarized: bool) -> Result<ParsedRequest, ApiError> {
     let model = form.model.filter(|m| !m.is_empty()).ok_or_else(|| {
         ApiError::invalid(

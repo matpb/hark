@@ -798,7 +798,7 @@ async fn without_speakers_every_format_is_unchanged_and_never_mentions_a_speaker
 }
 
 #[tokio::test]
-async fn jobs_ignore_x_diarize_and_still_reject_diarized_json() {
+async fn jobs_accept_diarized_json_but_this_rig_hands_the_manager_no_diarizer() {
     let r = rig("jobs", Opts::default());
     let b = "jb";
     let mut body = Vec::new();
@@ -821,15 +821,5 @@ async fn jobs_ignore_x_diarize_and_still_reject_diarized_json() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{text}");
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["error"]["param"], "response_format");
-    assert_eq!(v["error"]["code"], "invalid_value");
-    assert!(
-        !v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("diarized_json, ")
-            && !v["error"]["message"]
-                .as_str()
-                .unwrap()
-                .ends_with("diarized_json")
-    );
+    assert_eq!(v["error"]["code"], "diarizer_not_installed");
 }
