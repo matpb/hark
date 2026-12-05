@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake speaker-helper (protocol 1) for tests; behaviour is steered by FAKE_* env vars, see the branches below."""
+"""Fake speaker-helper (protocol 1) for tests; behaviour is steered by FAKE_* env vars, see the branches below (FAKE_TURNS: JSON list of offline turns)."""
 import json
 import os
 import struct
@@ -89,6 +89,9 @@ if arg("--preset") == "offline":
     if not os.environ.get("FAKE_NO_SPEECH"):
         res["speakers"] = 2
         res["turns"] = [{"slot": 1, "start": 0.0, "end": d / 2}, {"slot": 0, "start": d / 2, "end": d}]
+        if os.environ.get("FAKE_TURNS"):
+            res["turns"] = json.loads(os.environ["FAKE_TURNS"])
+            res["speakers"] = len({t["slot"] for t in res["turns"]})
     if arg("--embeddings") == "true":
         res["voiceprints"] = {} if os.environ.get("FAKE_NO_SPEECH") else {"0": {"speech_secs": 60.0, "vector": vec(0)}, "1": {"speech_secs": 4.0, "vector": vec(1)}, "5": {"speech_secs": 9.0, "vector": vec(5)}}
     out(res)

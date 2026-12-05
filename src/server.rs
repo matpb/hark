@@ -22,10 +22,12 @@ use crate::engine::{
     is_valid_language,
 };
 use crate::format;
+use crate::format::Spoken;
 use crate::jobs::JobManager;
 use crate::models::{ModelError, ModelInfo, OPENAI_ALIAS, Registry};
 use crate::pipeline::Transcription;
 use crate::scheduler::Lane;
+use crate::speaker_join::Turn;
 use crate::vocabulary::{
     KeywordError, MAX_KEYWORDS, VocabularyError, VocabularyStore, request_keywords,
 };
@@ -416,6 +418,7 @@ struct Form {
     x_priority: Option<String>,
     x_vad: Option<String>,
     x_vocabulary: Option<String>,
+    x_diarize: Option<String>,
 }
 
 async fn text_field(field: &mut Field<'_>) -> Result<String, ApiError> {
@@ -495,6 +498,7 @@ async fn read_form(mut mp: Multipart, state: &AppState) -> Result<Form, ApiError
             "x_priority" => form.x_priority = Some(text_field(&mut field).await?),
             "x_vad" => form.x_vad = Some(text_field(&mut field).await?),
             "x_vocabulary" => form.x_vocabulary = Some(text_field(&mut field).await?),
+            "x_diarize" => form.x_diarize = Some(text_field(&mut field).await?),
             // stream is accepted; unknown fields are ignored.
             _ => {}
         }
@@ -509,6 +513,7 @@ enum Format {
     Srt,
     Vtt,
     VerboseJson,
+    DiarizedJson,
 }
 
 struct ParsedRequest {
@@ -519,6 +524,25 @@ struct ParsedRequest {
     vocabulary: Option<String>,
     lane: Lane,
     opts: DecodeOptions,
+    /// The param that asked for speakers: `x_diarize` or `response_format`; `None` when not asked.
+    speakers: Option<&'static str>,
+}
+
+/// `x_diarize`: true or false, case-insensitive; empty means false.
+fn parse_x_diarize(raw: Option<&str>) -> Result<bool, ApiError> {
+    let invalid = |other: &str| {
+        ApiError::invalid(
+            "x_diarize",
+            "invalid_value",
+            format!("`{other}` is not true or false"),
+        )
+    };
+    match raw.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
+        Some(other) => Err(invalid(other)),
+    }
 }
 
 fn validate(mut form: Form) -> Result<ParsedRequest, ApiError> {
@@ -529,14 +553,27 @@ fn validate(mut form: Form) -> Result<ParsedRequest, ApiError> {
             "you must provide the `file` field",
         )
     })?;
-    Ok(ParsedRequest {
+    let x_diarize = parse_x_diarize(form.x_diarize.as_deref())?;
+    let mut req = ParsedRequest {
         audio,
-        ..validate_fields(form)?
-    })
+        ..validate_fields_for(form, true)?
+    };
+    req.speakers = if req.format == Format::DiarizedJson {
+        Some("response_format")
+    } else {
+        x_diarize.then_some("x_diarize")
+    };
+    Ok(req)
 }
 
+/// The formats of the jobs routes: `diarized_json` is a synchronous-route format.
 fn parse_format(raw: Option<&str>) -> Result<Format, ApiError> {
+    parse_format_for(raw, false)
+}
+
+fn parse_format_for(raw: Option<&str>, diarized: bool) -> Result<Format, ApiError> {
     Ok(match raw.map(str::trim) {
+        Some("diarized_json") if diarized => Format::DiarizedJson,
         None | Some("") | Some("json") => Format::Json,
         Some("text") => Format::Text,
         Some("srt") => Format::Srt,
@@ -546,7 +583,13 @@ fn parse_format(raw: Option<&str>) -> Result<Format, ApiError> {
             return Err(ApiError::invalid(
                 "response_format",
                 "invalid_value",
-                format!("`{other}` is not one of json, text, srt, verbose_json, vtt"),
+                if diarized {
+                    format!(
+                        "`{other}` is not one of json, text, srt, verbose_json, vtt, diarized_json"
+                    )
+                } else {
+                    format!("`{other}` is not one of json, text, srt, verbose_json, vtt")
+                },
             ));
         }
     })
@@ -581,6 +624,10 @@ fn validate_granularities(granularities: &[String], format: Format) -> Result<()
 
 /// Every field check except the file; `audio` comes back empty.
 fn validate_fields(form: Form) -> Result<ParsedRequest, ApiError> {
+    validate_fields_for(form, false)
+}
+
+fn validate_fields_for(form: Form, diarized: bool) -> Result<ParsedRequest, ApiError> {
     let model = form.model.filter(|m| !m.is_empty()).ok_or_else(|| {
         ApiError::invalid(
             "model",
@@ -607,7 +654,7 @@ fn validate_fields(form: Form) -> Result<ParsedRequest, ApiError> {
             "prompt is too long",
         ));
     }
-    let format = parse_format(form.response_format.as_deref())?;
+    let format = parse_format_for(form.response_format.as_deref(), diarized)?;
     let temperature = match form.temperature.as_deref().map(str::trim) {
         None | Some("") => 0.0,
         Some(t) => t
@@ -672,6 +719,7 @@ fn validate_fields(form: Form) -> Result<ParsedRequest, ApiError> {
         format,
         granularities: form.granularities,
         vocabulary: form.x_vocabulary,
+        speakers: None,
         lane,
         opts: DecodeOptions {
             language,
@@ -858,6 +906,12 @@ async fn transcribe(
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     let mut req = validate(read_form(multipart, state).await?)?;
+    if let Some(param) = req.speakers {
+        state
+            .diarizer
+            .file_ready(false)
+            .map_err(|e| speaker_error(e, param))?;
+    }
     req.opts.vocabulary = state
         .vocabulary
         .resolve(req.vocabulary.as_deref())
@@ -881,22 +935,35 @@ async fn transcribe(
     let secs = samples.len() as f64 / SAMPLE_RATE as f64;
     meta.audio_secs = secs;
 
-    let result: Transcription = if samples.len() < MIN_SAMPLES {
+    let audio = Arc::new(samples);
+    let mut turns: Vec<Turn> = Vec::new();
+    let result: Transcription = if audio.len() < MIN_SAMPLES {
         Transcription {
             language: req.opts.language.clone(),
             ..Default::default()
         }
     } else {
+        let diar = req.speakers.map(|param| {
+            let diarizer = state.diarizer.clone();
+            let samples = audio.clone();
+            let status = state.engine.status();
+            AbortOnDrop(tokio::spawn(async move {
+                diarizer
+                    .diarize_slots(samples, &status)
+                    .await
+                    .map_err(|e| speaker_error(e, param))
+            }))
+        });
         let engine = state.engine.clone();
         let job = TranscribeRequest {
             id: id.to_string(),
             lane: req.lane,
             model: ModelRef { id: entry.id, path },
-            audio: Arc::new(samples),
+            audio: audio.clone(),
             opts: req.opts.clone(),
             cancel,
         };
-        tokio::task::spawn_blocking(move || {
+        let out = tokio::task::spawn_blocking(move || {
             let out = engine.run(&job);
             drop(job);
             crate::scheduler::trim_heap();
@@ -904,15 +971,29 @@ async fn transcribe(
         })
         .await
         .map_err(|e| internal_with(e, id))?
-        .map_err(|e| engine_error(e, id))?
+        .map_err(|e| engine_error(e, id))?;
+        if let Some(mut diar) = diar {
+            let slots = (&mut diar.0).await.map_err(|e| internal_with(e, id))??;
+            turns = slots.turns;
+        }
+        out
     };
     meta.queue_wait_secs = result.queue_wait_secs;
     if state.config.server.log_text {
         tracing::debug!(request_id = %id, text = %result.text(), "transcript");
     }
 
+    if req.speakers.is_some() {
+        let spoken = format::attribute(&result, &turns);
+        return Ok(render_speakers(
+            (req.format, req.opts.temperature, &req.granularities),
+            &result,
+            secs,
+            spoken.as_ref(),
+        ));
+    }
     Ok(match req.format {
-        Format::Json => Json(json!({
+        Format::Json | Format::DiarizedJson => Json(json!({
             "text": result.text(),
             "usage": {"type": "duration", "seconds": secs},
         }))
@@ -928,6 +1009,56 @@ async fn transcribe(
         ))
         .into_response(),
     })
+}
+
+/// The response of a request that asked for speakers; `spoken` is `None` for "no speech".
+fn render_speakers(
+    (format, temperature, granularities): (Format, f32, &[String]),
+    result: &Transcription,
+    secs: f64,
+    spoken: Option<&Spoken>,
+) -> Response {
+    match (format, spoken) {
+        (Format::DiarizedJson, s) => Json(format::diarized_json(result, secs, s)).into_response(),
+        (Format::VerboseJson, s) => Json(format::verbose_json_speakers(
+            result,
+            secs,
+            temperature,
+            granularities,
+            s,
+        ))
+        .into_response(),
+        (Format::Json, Some(s)) => Json(json!({
+            "text": format::render_text_speakers(s),
+            "usage": {"type": "duration", "seconds": secs},
+        }))
+        .into_response(),
+        (Format::Json, None) => Json(json!({
+            "text": result.text(),
+            "usage": {"type": "duration", "seconds": secs},
+        }))
+        .into_response(),
+        (Format::Text, Some(s)) => plain(format::render_text_speakers(s)),
+        (Format::Text, None) => plain(result.text()),
+        (Format::Srt, Some(s)) => plain(format::render_srt_speakers(s)),
+        (Format::Srt, None) => plain(format::render_srt(&result.segments)),
+        (Format::Vtt, Some(s)) => plain(format::render_vtt_speakers(s)),
+        (Format::Vtt, None) => plain(format::render_vtt(&result.segments)),
+    }
+}
+
+/// A diarization failure on the transcription route names the field that asked for speakers.
+fn speaker_error(e: crate::diarize::DiarError, param: &'static str) -> ApiError {
+    ApiError::invalid(param, e.code, e.message)
+}
+
+/// Aborts the task when dropped, so a pass still queued for the helper does not outlive a failed request.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Dropped with the handler future when the client disconnects; tells the engine to stop.

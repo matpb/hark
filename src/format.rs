@@ -4,9 +4,12 @@ use std::io::Write;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::diarize::slot_letter;
 use crate::pipeline::{Segment, Transcription};
+use crate::speaker_join::{JoinWord, Turn, join};
 
 /// UTF-8 bytes over zlib-compressed bytes, as openai-whisper computes it.
 pub fn compression_ratio(text: &str) -> f64 {
@@ -128,6 +131,274 @@ pub fn verbose_json(
         json!({"type": "duration", "seconds": duration}),
     );
     Value::Object(obj)
+}
+
+/// One word of a transcript with the letter of its speaker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpokenWord {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    pub letter: String,
+}
+
+/// The words of one whisper segment; `from_words` is false when the segment had none and stands in as one word.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpokenSegment {
+    pub words: Vec<SpokenWord>,
+    pub from_words: bool,
+}
+
+/// Every word of a transcript with a speaker letter, segments in the order of `Transcription::segments`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spoken {
+    pub segments: Vec<SpokenSegment>,
+}
+
+fn to_ms(secs: f64) -> i64 {
+    (secs * 1000.0).round() as i64
+}
+
+/// Joins the words to the helper's turns. `None` when there are no words or no turns ("no speech").
+pub fn attribute(t: &Transcription, turns: &[Turn]) -> Option<Spoken> {
+    if turns.is_empty() {
+        return None;
+    }
+    let mut flat: Vec<(String, f64, f64)> = Vec::new();
+    let mut shape: Vec<(usize, bool)> = Vec::new();
+    for seg in &t.segments {
+        if seg.words.is_empty() {
+            flat.push((seg.text.clone(), seg.start, seg.end));
+            shape.push((1, false));
+        } else {
+            flat.extend(seg.words.iter().map(|w| (w.word.clone(), w.start, w.end)));
+            shape.push((seg.words.len(), true));
+        }
+    }
+    if flat.is_empty() {
+        return None;
+    }
+    let words: Vec<JoinWord> = flat
+        .iter()
+        .map(|(_, s, e)| JoinWord {
+            start_ms: to_ms(*s),
+            end_ms: to_ms(*e),
+        })
+        .collect();
+    let slots = join(&words, turns)
+        .into_iter()
+        .collect::<Option<Vec<u8>>>()?;
+    let mut order: Vec<u8> = Vec::new();
+    let mut letters = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let idx = order.iter().position(|s| *s == slot).unwrap_or_else(|| {
+            order.push(slot);
+            order.len() - 1
+        });
+        letters.push(slot_letter(idx));
+    }
+    let mut flat = flat.into_iter().zip(letters);
+    let segments = shape
+        .into_iter()
+        .map(|(n, from_words)| SpokenSegment {
+            words: flat
+                .by_ref()
+                .take(n)
+                .map(|((text, start, end), letter)| SpokenWord {
+                    text,
+                    start,
+                    end,
+                    letter,
+                })
+                .collect(),
+            from_words,
+        })
+        .collect();
+    Some(Spoken { segments })
+}
+
+impl Spoken {
+    /// The letter holding most of the segment's words; a tie goes to the letter that appears first in it.
+    fn segment_speaker(&self, index: usize) -> Option<&str> {
+        let words = &self.segments.get(index)?.words;
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for w in words {
+            match counts.iter_mut().find(|(l, _)| *l == w.letter) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((&w.letter, 1)),
+            }
+        }
+        let mut best: Option<(&str, usize)> = None;
+        for (l, n) in counts {
+            if best.is_none_or(|(_, b)| n > b) {
+                best = Some((l, n));
+            }
+        }
+        best.map(|(l, _)| l)
+    }
+}
+
+/// A maximal run of consecutive words with one speaker.
+struct Run {
+    letter: String,
+    start: f64,
+    end: f64,
+    text: String,
+}
+
+fn runs<'a>(words: impl Iterator<Item = &'a SpokenWord>) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for w in words {
+        match out.last_mut() {
+            Some(r) if r.letter == w.letter => {
+                r.end = w.end;
+                r.text.push_str(&w.text);
+            }
+            _ => out.push(Run {
+                letter: w.letter.clone(),
+                start: w.start,
+                end: w.end,
+                text: w.text.clone(),
+            }),
+        }
+    }
+    for r in &mut out {
+        r.text = r.text.trim().to_string();
+    }
+    out.retain(|r| !r.text.is_empty());
+    out
+}
+
+/// Speaker runs, one list per whisper segment: a run never spans two segments.
+fn segment_runs(spoken: &Spoken) -> Vec<Run> {
+    spoken
+        .segments
+        .iter()
+        .flat_map(|s| runs(s.words.iter()))
+        .collect()
+}
+
+fn run_cues(runs: &[Run], sep: char) -> String {
+    let mut out = String::new();
+    for (i, r) in runs.iter().enumerate() {
+        if sep == ',' {
+            out.push_str(&format!("{}\n", i + 1));
+        }
+        let text = if sep == ',' {
+            format!("{}: {}", r.letter, r.text)
+        } else {
+            format!("<v {}>{}", r.letter, r.text)
+        };
+        out.push_str(&format!(
+            "{} --> {}\n{text}\n\n",
+            clock(r.start, sep),
+            clock(r.end.max(r.start), sep)
+        ));
+    }
+    out
+}
+
+pub fn render_srt_speakers(spoken: &Spoken) -> String {
+    run_cues(&segment_runs(spoken), ',')
+}
+
+pub fn render_vtt_speakers(spoken: &Spoken) -> String {
+    format!("WEBVTT\n\n{}", run_cues(&segment_runs(spoken), '.'))
+}
+
+/// One `A: text` line per run of consecutive words with the same letter, across segments.
+pub fn render_text_speakers(spoken: &Spoken) -> String {
+    runs(spoken.segments.iter().flat_map(|s| s.words.iter()))
+        .iter()
+        .map(|r| format!("{}: {}", r.letter, r.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Serialize)]
+pub struct DiarizedSegment {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: String,
+    start: f64,
+    end: f64,
+    text: String,
+    speaker: String,
+}
+
+#[derive(Serialize)]
+struct DiarizedUsage {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    seconds: f64,
+}
+
+/// OpenAI's `TranscriptionDiarized`; the field order is the serialization order.
+#[derive(Serialize)]
+pub struct Diarized {
+    task: &'static str,
+    duration: f64,
+    text: String,
+    segments: Vec<DiarizedSegment>,
+    usage: DiarizedUsage,
+}
+
+/// `diarized_json`: one segment per speaker run; `spoken` is `None` for "no speech".
+pub fn diarized_json(t: &Transcription, duration_secs: f64, spoken: Option<&Spoken>) -> Diarized {
+    let duration = round6(duration_secs);
+    let segments = spoken
+        .map(segment_runs)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| DiarizedSegment {
+            kind: "transcript.text.segment",
+            id: format!("seg_{:03}", i + 1),
+            start: round6(r.start),
+            end: round6(r.end.max(r.start)),
+            text: r.text,
+            speaker: r.letter,
+        })
+        .collect();
+    Diarized {
+        task: "transcribe",
+        duration,
+        text: t.text(),
+        segments,
+        usage: DiarizedUsage {
+            kind: "duration",
+            seconds: duration,
+        },
+    }
+}
+
+/// `verbose_json` plus `speaker` on every word and segment object; `null` when `spoken` is `None`.
+pub fn verbose_json_speakers(
+    t: &Transcription,
+    duration_secs: f64,
+    temperature: f32,
+    granularities: &[String],
+    spoken: Option<&Spoken>,
+) -> Value {
+    let mut v = verbose_json(t, duration_secs, temperature, granularities);
+    if let Some(segments) = v.get_mut("segments").and_then(Value::as_array_mut) {
+        for (i, s) in segments.iter_mut().enumerate() {
+            s["speaker"] = spoken
+                .and_then(|sp| sp.segment_speaker(i))
+                .map_or(Value::Null, |l| json!(l));
+        }
+    }
+    if let Some(words) = v.get_mut("words").and_then(Value::as_array_mut) {
+        let letters: Vec<&str> = spoken
+            .into_iter()
+            .flat_map(|sp| sp.segments.iter().filter(|s| s.from_words))
+            .flat_map(|s| s.words.iter().map(|w| w.letter.as_str()))
+            .collect();
+        for (i, w) in words.iter_mut().enumerate() {
+            w["speaker"] = letters.get(i).map_or(Value::Null, |l| json!(l));
+        }
+    }
+    v
 }
 
 #[cfg(test)]

@@ -15,11 +15,14 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use hark::config::Config;
-use hark::engine::WhisperEngine;
+use hark::engine::{Transcriber, WhisperEngine};
 use hark::jobs::JobManager;
 use hark::models::Registry;
 use hark::server::{AppState, router};
 use hark::vocabulary::VocabularyStore;
+
+/// One model-backed test at a time: whisper and the helper together would leave the direct helper run without VRAM.
+static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set"))
@@ -69,6 +72,7 @@ async fn real_helper_finds_two_speakers_and_unit_vectors() {
         eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
         return;
     }
+    let _gate = GATE.lock().await;
     let (app, dir) = build_app("sessions");
 
     let req = Request::post("/hark/v1/diarize/sessions")
@@ -138,6 +142,7 @@ async fn file_pass_equals_the_helper_run_directly() {
         eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
         return;
     }
+    let _gate = GATE.lock().await;
     let (app, dir) = build_app("file");
     let all = hark::audio::decode_wav(&std::fs::read(env("HARK_DIAR_WAV")).unwrap()).unwrap();
     let samples = &all[..all.len().min(300 * 16_000)];
@@ -241,5 +246,118 @@ async fn file_pass_equals_the_helper_run_directly() {
         "no unit 192-float voiceprint among {} entries",
         vectors.len()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Like `build_app`, with whisper models found as in tests/model_backed.rs and the default model set to large-v3-turbo.
+fn build_app_with_whisper(tag: &str) -> (axum::Router, std::path::PathBuf, Arc<WhisperEngine>) {
+    let dir = std::env::temp_dir().join(format!("hark-diar-live-{}-{tag}", std::process::id()));
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    for (var, file) in [
+        ("HARK_DIAR_MODEL", "Nemotron-3-Diarization.q8_0.gguf"),
+        ("HARK_EMBED_MODEL", "nemo_en_titanet_large.onnx"),
+    ] {
+        std::os::unix::fs::symlink(env(var), models.join(file)).unwrap();
+    }
+    let mut cfg = Config::default();
+    if let Ok(extra) = std::env::var("HARK_TEST_MODELS_DIR") {
+        cfg.models.extra_dirs = vec![extra];
+    }
+    cfg.models.dir = models.display().to_string();
+    cfg.engine.default_model = "large-v3-turbo".into();
+    cfg.jobs.dir = dir.join("jobs").display().to_string();
+    cfg.diarization.enabled = true;
+    cfg.diarization.helper = env("HARK_SPEAKER_HELPER");
+    let registry = Arc::new(Registry::from_config(&cfg));
+    registry
+        .resolve_installed("large-v3-turbo")
+        .expect("large-v3-turbo installed in HARK_TEST_MODELS_DIR (default ~/.config/Wspr/models)");
+    let engine = Arc::new(WhisperEngine::from_config(&cfg, &registry));
+    let cfg = Arc::new(cfg);
+    let jobs = JobManager::open(cfg.clone(), registry.clone(), engine.clone()).unwrap();
+    let app = router(AppState::new(
+        cfg.clone(),
+        registry,
+        engine.clone(),
+        Arc::new(VocabularyStore::new(&cfg.vocabulary)),
+        jobs,
+    ));
+    (app, dir, engine)
+}
+
+fn float_wav(samples: &[f32]) -> Vec<u8> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = hound::WavWriter::new(&mut cur, spec).unwrap();
+        for s in samples {
+            w.write_sample(*s).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+    cur.into_inner()
+}
+
+fn transcription_request(wav: &[u8], format: &str) -> Request<Body> {
+    let b = "live-tx-boundary";
+    let mut body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o-transcribe-diarize\r\n--{b}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n{format}\r\n--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    Request::post("/v1/audio/transcriptions")
+        .header("content-type", format!("multipart/form-data; boundary={b}"))
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transcriptions_diarized_json_has_speakers_on_a_real_meeting() {
+    if !std::env::var("HARK_DIAR_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
+        return;
+    }
+    let _gate = GATE.lock().await;
+    let (app, dir, engine) = build_app_with_whisper("transcribe");
+    let all = hark::audio::decode_wav(&std::fs::read(env("HARK_DIAR_WAV")).unwrap()).unwrap();
+    let wav = float_wav(&all[..all.len().min(120 * 16_000)]);
+
+    let started = std::time::Instant::now();
+    let (st, got) = call(&app, transcription_request(&wav, "diarized_json")).await;
+    eprintln!(
+        "POST /v1/audio/transcriptions diarized_json on 120 s: {:.2} s wall",
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(st, StatusCode::OK, "{got}");
+    let (st, plain) = call(&app, transcription_request(&wav, "json")).await;
+    assert_eq!(st, StatusCode::OK, "{plain}");
+
+    let segments = got["segments"].as_array().expect("segments");
+    assert!(!segments.is_empty(), "no segments");
+    let mut speakers = BTreeSet::new();
+    let mut last_start = f64::MIN;
+    for s in segments {
+        for key in ["type", "id", "start", "end", "text", "speaker"] {
+            assert!(!s[key].is_null(), "segment without {key}: {s}");
+        }
+        speakers.insert(s["speaker"].as_str().unwrap().to_string());
+        let start = s["start"].as_f64().unwrap();
+        assert!(start >= last_start, "segments out of order at {s}");
+        last_start = start;
+    }
+    eprintln!("speakers: {speakers:?}, {} segments", segments.len());
+    assert!(speakers.len() >= 2, "speakers: {speakers:?}");
+    assert_eq!(got["text"], plain["text"], "top-level text equals json's");
+    // Free the whisper context before the process exits; teardown at exit can crash.
+    engine.unload_model("large-v3-turbo").unwrap();
+    drop(app);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }

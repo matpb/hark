@@ -62,7 +62,7 @@ cargo clippy --all-targets -- -D warnings
 echo "== unit tests"
 cargo test --features vulkan
 echo "== diarization sessions against the fake speaker-helper"
-cargo test --features vulkan --test diarize_sessions
+cargo test --features vulkan --test diarize_sessions --test diarize_transcribe
 echo "== install script: root guard, upgrade, rollback"
 scripts/test-install.sh
 echo "== model-backed tests"

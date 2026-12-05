@@ -14,5 +14,6 @@ pub mod pipeline;
 pub mod pull;
 pub mod scheduler;
 pub mod server;
+pub mod speaker_join;
 pub mod sys;
 pub mod vocabulary;

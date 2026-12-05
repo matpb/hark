@@ -476,7 +476,7 @@ pub(super) async fn result(
 fn render(stored: &StoredResult, fmt: Format, granularities: &[String]) -> Response {
     let t = stored.transcription();
     match fmt {
-        Format::Json => Json(json!({
+        Format::Json | Format::DiarizedJson => Json(json!({
             "text": t.text(),
             "usage": {"type": "duration", "seconds": stored.duration},
         }))

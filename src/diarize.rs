@@ -175,6 +175,12 @@ impl Drop for Counted<'_> {
     }
 }
 
+/// The helper's turns for one file with their slot numbers, times in milliseconds.
+pub struct SlotTurns {
+    pub duration: f64,
+    pub turns: Vec<crate::speaker_join::Turn>,
+}
+
 pub struct Diarizer {
     config: Arc<Config>,
     registry: Arc<Registry>,
@@ -547,6 +553,31 @@ impl Diarizer {
         x_embeddings: bool,
         status: &StatusReport,
     ) -> Result<Value, DiarError> {
+        self.file_pass(samples, x_embeddings, false, status).await
+    }
+
+    /// The file pass without letters or voiceprints: the helper's slots as it printed them.
+    pub async fn diarize_slots(
+        &self,
+        samples: Arc<Vec<f32>>,
+        status: &StatusReport,
+    ) -> Result<SlotTurns, DiarError> {
+        let v = self.file_pass(samples, false, true, status).await?;
+        parse_slot_turns(&v).ok_or_else(|| {
+            file_err(
+                "diarization_failed",
+                "the speaker helper failed on this file",
+            )
+        })
+    }
+
+    async fn file_pass(
+        &self,
+        samples: Arc<Vec<f32>>,
+        x_embeddings: bool,
+        slots_only: bool,
+        status: &StatusReport,
+    ) -> Result<Value, DiarError> {
         let cfg = &self.config.diarization;
         if !cfg.enabled {
             return Err(file_disabled());
@@ -593,6 +624,7 @@ impl Diarizer {
             diar_model,
             embed_model,
             embeddings: x_embeddings,
+            slots_only,
             device,
             reason,
             reserve: self.reserve_mib(status),
@@ -791,6 +823,7 @@ struct FilePlan {
     diar_model: PathBuf,
     embed_model: Option<PathBuf>,
     embeddings: bool,
+    slots_only: bool,
     device: String,
     reason: Option<&'static str>,
     reserve: u64,
@@ -870,12 +903,12 @@ fn finish_file_pass(plan: &FilePlan, out: RunOutcome) -> Result<Value, DiarError
     }
     match out.code {
         Some(0) => match out.result.as_ref().and_then(|r| {
-            build_file_response(
-                r,
-                plan.samples.len() as f64 / SAMPLE_RATE,
-                plan.embeddings,
-                &plan.voiceprint_model,
-            )
+            let fallback = plan.samples.len() as f64 / SAMPLE_RATE;
+            if plan.slots_only {
+                build_slot_response(r, fallback)
+            } else {
+                build_file_response(r, fallback, plan.embeddings, &plan.voiceprint_model)
+            }
         }) {
             Some(v) => Ok(v),
             None => Err(failed()),
@@ -981,7 +1014,7 @@ fn run_offline(plan: &FilePlan, device: &str) -> RunOutcome {
 }
 
 /// Letters in order of first appearance of each slot: the first slot seen is `A`.
-fn slot_letter(index: usize) -> String {
+pub(crate) fn slot_letter(index: usize) -> String {
     let mut n = index;
     let mut s = String::new();
     loop {
@@ -1038,6 +1071,41 @@ fn build_file_response(
         out["voiceprints"] = json!({"model": model, "dims": 192, "speakers": speakers});
     }
     Some(out)
+}
+
+/// The helper's turns with their slots, as an intermediate value for `diarize_slots`; `None` when malformed.
+fn build_slot_response(result: &Value, fallback_duration: f64) -> Option<Value> {
+    let mut slots: Vec<u64> = Vec::new();
+    let mut turns = Vec::new();
+    for t in result["turns"].as_array()? {
+        let slot = t["slot"].as_u64()?;
+        let (start, end) = (t["start"].as_f64()?, t["end"].as_f64()?);
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+        turns.push(json!({"slot": slot, "start": start, "end": end}));
+    }
+    Some(json!({
+        "duration": result["duration"].as_f64().unwrap_or(fallback_duration),
+        "speakers": slots,
+        "turns": turns,
+    }))
+}
+
+fn parse_slot_turns(v: &Value) -> Option<SlotTurns> {
+    let ms = |x: f64| (x * 1000.0).round() as i64;
+    let mut turns = Vec::new();
+    for t in v["turns"].as_array()? {
+        turns.push(crate::speaker_join::Turn {
+            slot: u8::try_from(t["slot"].as_u64()?).ok()?,
+            start_ms: ms(t["start"].as_f64()?),
+            end_ms: ms(t["end"].as_f64()?),
+        });
+    }
+    Some(SlotTurns {
+        duration: v["duration"].as_f64()?,
+        turns,
+    })
 }
 
 fn limit_err() -> DiarError {

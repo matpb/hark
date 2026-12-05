@@ -297,6 +297,8 @@ pub struct Registry {
 }
 
 pub const OPENAI_ALIAS: &str = "whisper-1";
+/// OpenAI's diarization model id; it resolves to the default model like `whisper-1`.
+pub const OPENAI_DIARIZE_ALIAS: &str = "gpt-4o-transcribe-diarize";
 
 impl Registry {
     pub fn new(dirs: Vec<PathBuf>, aliases: BTreeMap<String, String>) -> Registry {
@@ -306,8 +308,13 @@ impl Registry {
     pub fn from_config(cfg: &Config) -> Registry {
         let mut dirs = vec![expand_tilde(&cfg.models.dir)];
         dirs.extend(cfg.models.extra_dirs.iter().map(|d| expand_tilde(d)));
-        let mut aliases =
-            BTreeMap::from([(OPENAI_ALIAS.to_string(), cfg.engine.default_model.clone())]);
+        let mut aliases = BTreeMap::from([
+            (OPENAI_ALIAS.to_string(), cfg.engine.default_model.clone()),
+            (
+                OPENAI_DIARIZE_ALIAS.to_string(),
+                cfg.engine.default_model.clone(),
+            ),
+        ]);
         aliases.extend(cfg.aliases.clone());
         Registry::new(dirs, aliases)
     }
