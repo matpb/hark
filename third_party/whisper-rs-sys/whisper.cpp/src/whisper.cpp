@@ -7169,6 +7169,7 @@ static int whisper_full_with_state_impl(
                     WHISPER_LOG_DEBUG("%s: recreating KV cache: n_decoders_cur = %d\n", __func__, n_decoders_cur);
 
                     whisper_kv_cache_free(state->kv_self);
+                    state->kv_self.buffer = nullptr; // HARK PATCH: kv failure keeps state
 
                     // overallocate to workaround KV cache fragmentation issues
                     const int factor = n_decoders_cur > 1 ? n_decoders_cur + 2 : 1;
@@ -7178,7 +7179,6 @@ static int whisper_full_with_state_impl(
                                 ctx->model.hparams.n_text_layer,
                                 GGML_PAD(ctx->model.hparams.n_text_ctx, 256)*factor)) {
                         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
-                        whisper_free_state(state);
                         return -7;
                     }
 

@@ -24,7 +24,7 @@ What it needs:
 - Linux (the scripts and the Vulkan checks assume it), `curl`, `python3`, `ffmpeg`, `uv` (runs the SDK test with a pinned `openai`).
 - The models, in one directory: `ggml-large-v3-turbo.bin`, `ggml-silero-v5.1.2.bin`, `ggml-base.bin`, `ggml-small.bin` and `ggml-medium.bin` (`hark models pull <id>` downloads them into `~/.local/share/hark/models`). Point the tests at that directory with `HARK_TEST_MODELS_DIR`; the default is `~/.config/Wspr/models`.
 - `nvidia-smi` for `scripts/vram.sh` (and `scripts/soak.sh`), and whisper.cpp's `whisper-cli` 1.8.6 for `scripts/parity.sh` (`WHISPER_CLI` overrides the path).
-- If a hark service is installed and answering on 8797, the script unloads its model for the run and loads it back at the end, so the GPU is shared.
+- A hark service installed and answering on 8797 is left alone. With `HARK_TEST_FREE_LIVE=1` the script unloads its models for the run and loads them back at the end.
 
 Without a GPU or the models you can still run the parts that need neither:
 

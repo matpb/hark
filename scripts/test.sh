@@ -42,8 +42,8 @@ trap cleanup EXIT
   printf '\n[jobs]\ndir = "%s/jobs"\n' "$WORK"
 } > "$CONFIG"
 
-# An installed service holds ~2.6 GiB of VRAM; free it so the test servers and whisper-cli fit beside other GPU users.
-if live_hark; then
+# The installed service is left alone; HARK_TEST_FREE_LIVE=1 unloads its models (~2.6 GiB of VRAM) for the run, then reloads them.
+if [[ "${HARK_TEST_FREE_LIVE:-}" == 1 ]] && live_hark; then
   mapfile -t RELOAD_MODELS < <("$LIVE_BIN" status 2>/dev/null | python3 -I -c 'import json,sys
 d = json.load(sys.stdin)
 for m in sorted(d.get("models", []), key=lambda m: bool(m.get("active"))):

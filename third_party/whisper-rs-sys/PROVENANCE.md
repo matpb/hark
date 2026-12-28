@@ -14,8 +14,9 @@ Applied in this order; the files sit one level up, in `third_party/`.
 3. `midmeeting-backend-oom.patch`: a GPU out-of-memory during a run (a C++ exception from the Vulkan backend, a failed compute-buffer reserve, an uninitialised batch on an early state failure, leaks on those paths) returns error code -100 or a failed init instead of aborting. The wrappers return `WHISPER_MIDMEETING_BACKEND_EXCEPTION` (-100), which hark maps to a CPU fallback.
 4. `hark-build.patch`: `build.rs` adaptations. It checks every patch marker below before compiling, deletes a stale CMake cache, and selects the Windows and macOS branches from the cargo target instead of the host.
 5. `hark-release-devices.patch`: adds `ggml_backend_vk_release_devices()`, which destroys the cached Vulkan devices once nothing uses them so the driver frees its per-submit bookkeeping. hark calls it after the last model unloads.
+6. `hark-kv-failure.patch`: a failed self-attention KV cache recreation returns -7 and leaves the state for the caller to free, instead of freeing it inside `whisper_full_with_state` while the caller still owns it.
 
-Markers that `build.rs` requires (it refuses to build when one is missing): `MIDMEETING PATCH: median_filter`, `model buffer`, `backend exception`, `state batch`, `kv cache ctx`, `unwind guard`, `load failure frees` and the exact `#define WHISPER_MIDMEETING_BACKEND_EXCEPTION -100` line in `whisper.cpp/src/whisper.cpp`; `MIDMEETING PATCH: gallocr reserve` in `whisper.cpp/ggml/src/ggml-alloc.c`; `HARK PATCH: release devices` in `ggml-vulkan.cpp`.
+Markers that `build.rs` requires (it refuses to build when one is missing): `MIDMEETING PATCH: median_filter`, `model buffer`, `backend exception`, `state batch`, `kv cache ctx`, `unwind guard`, `load failure frees`, `HARK PATCH: kv failure keeps state` and the exact `#define WHISPER_MIDMEETING_BACKEND_EXCEPTION -100` line in `whisper.cpp/src/whisper.cpp`; `MIDMEETING PATCH: gallocr reserve` in `whisper.cpp/ggml/src/ggml-alloc.c`; `HARK PATCH: release devices` in `ggml-vulkan.cpp`.
 
 ## Re-applying after a whisper-rs-sys bump
 
@@ -26,7 +27,7 @@ cp third_party/whisper-rs-sys/PROVENANCE.md third_party/whisper-rs-sys/UNLICENSE
 rm -rf third_party/whisper-rs-sys && mv /tmp/wrs-new/whisper-rs-sys-<new-version> third_party/whisper-rs-sys
 rm -f third_party/whisper-rs-sys/Cargo.toml.orig third_party/whisper-rs-sys/.cargo_vcs_info.json third_party/whisper-rs-sys/Cargo.lock
 cp /tmp/PROVENANCE.md /tmp/UNLICENSE third_party/whisper-rs-sys/
-for p in midmeeting-dtw-guard midmeeting-model-alloc midmeeting-backend-oom hark-build hark-release-devices; do
+for p in midmeeting-dtw-guard midmeeting-model-alloc midmeeting-backend-oom hark-build hark-release-devices hark-kv-failure; do
   patch -p1 -d third_party/whisper-rs-sys < third_party/$p.patch
 done
 ```

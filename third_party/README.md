@@ -9,5 +9,6 @@ The patch files record the diffs already applied to the tree, in this order:
 - `midmeeting-backend-oom.patch`: a GPU out-of-memory mid-run returns an error instead of aborting.
 - `hark-build.patch`: `build.rs` marker checks, CMake cache cleanup and target-based platform branches.
 - `hark-release-devices.patch`: `ggml_backend_vk_release_devices()` destroys the cached Vulkan devices once nothing uses them, so the driver frees its per-submit bookkeeping; hark calls it after the last model unloads.
+- `hark-kv-failure.patch`: a failed KV cache recreation (-7) keeps the state whole, so the caller frees it and its memory comes back.
 
-`whisper-rs-sys/build.rs` refuses to build if a `MIDMEETING PATCH` marker is missing from `whisper.cpp` or the `HARK PATCH: release devices` marker is missing from `ggml-vulkan.cpp`.
+`whisper-rs-sys/build.rs` refuses to build if a `MIDMEETING PATCH` marker is missing from `whisper.cpp` or the `HARK PATCH: release devices` marker is missing from `ggml-vulkan.cpp`, or the `HARK PATCH: kv failure keeps state` marker from `whisper.cpp`.

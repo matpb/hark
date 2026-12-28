@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 #[cfg(any(feature = "vulkan", feature = "metal"))]
 use std::ffi::CStr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use whisper_rs::{
     DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext,
@@ -20,11 +20,18 @@ use crate::pipeline::{
     Span, TokenInfo, Transcription,
 };
 use crate::scheduler::{
-    Backend, ChunkFailure, ChunkOut, ChunkRequest, ChunkTask, DeviceStatus, Lane, LoadReport,
-    Scheduler, SchedulerConfig, StatusReport,
+    Backend, ChunkDone, ChunkFailure, ChunkOut, ChunkRequest, ChunkTask, DeviceStatus, Lane,
+    LoadReport, Scheduler, SchedulerConfig, StatusReport,
 };
 
 pub const MIN_SAMPLES: usize = MIN_CHUNK;
+
+/// 3 s of speech (16 kHz mono s16le) decoded once after a load so the first request is warm.
+const WARMUP_PCM: &[u8] = include_bytes!("../assets/warmup.s16le");
+/// What one decode state takes, and the headroom a guest load leaves, in MiB.
+const GUEST_MARGIN_MIB: u64 = 512;
+/// How long the default model must be unused before an idle device recycle, when it is pinned.
+const PINNED_RECYCLE_QUIET: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default)]
 pub struct DecodeOptions {
@@ -59,6 +66,14 @@ pub enum EngineError {
     ModelBusy(String),
     #[error("keywords and prompt need {needed} prompt tokens; the model keeps at most {limit}")]
     KeywordsTooLong { needed: usize, limit: usize },
+    #[error(
+        "not enough free GPU memory to load {model} beside the default model: needs about {need_mib} MiB, {free_mib} MiB free; try again later or use the default model"
+    )]
+    NoGpuMemory {
+        model: String,
+        need_mib: u64,
+        free_mib: u64,
+    },
 }
 
 /// One transcription request as the scheduler sees it.
@@ -325,9 +340,99 @@ struct Loaded {
     /// Whether this context was built on a GPU; only those can raise a device fault.
     on_gpu: bool,
     vram_per_state_mib: Option<u64>,
-    /// `None` once a state is retired after whisper `-7`.
+    /// `None` once a state is retired: after whisper `-7`, or a guest's GPU fault.
     states: Vec<Mutex<Option<WhisperState>>>,
     ctx: WhisperContext,
+    warmed: AtomicBool,
+    /// Last field: a guest is counted out only after its memory is freed.
+    guest: Option<GuestGuard>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Holds the default model; the only backend when pinning is off.
+    Primary,
+    /// Holds the other models beside a pinned default.
+    Guest,
+}
+
+/// What the backends sharing one GPU device need to know about each other.
+#[derive(Default)]
+struct DeviceShared {
+    /// Set once the GPU failed: every later load runs on the CPU.
+    force_cpu: AtomicBool,
+    fell_back_from: Mutex<Option<String>>,
+    /// Guest models resident (active or parked) or loading.
+    guests: AtomicUsize,
+    /// Chunks guests decoded, not yet credited to the recycle count.
+    guest_chunks: AtomicU64,
+    primary_resident: AtomicBool,
+    /// What the primary took at its last GPU load.
+    primary_need_mib: AtomicU64,
+}
+
+/// One guest model counted in `DeviceShared::guests` for as long as it lives.
+struct GuestGuard(Arc<DeviceShared>);
+
+impl GuestGuard {
+    fn new(shared: &Arc<DeviceShared>) -> GuestGuard {
+        shared.guests.fetch_add(1, Ordering::SeqCst);
+        GuestGuard(shared.clone())
+    }
+}
+
+impl Drop for GuestGuard {
+    fn drop(&mut self) {
+        self.0.guests.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One decode state with its beam-search KV cache, measured on Vulkan and rounded up, in MiB.
+fn state_need_mib(id: &str) -> u64 {
+    let base = crate::models::base_model_id(id);
+    match base.strip_suffix(".en").unwrap_or(base) {
+        "large-v1" | "large-v2" | "large-v3" => 1800,
+        "large-v3-turbo" => 1000,
+        "medium" => 1200,
+        _ => 600,
+    }
+}
+
+/// GPU memory a guest load asks for: its file, one state, a margin and what the default model still needs.
+fn guest_need_mib(file_mib: u64, state_mib: u64, primary_missing_mib: u64) -> u64 {
+    file_mib
+        .saturating_add(state_mib)
+        .saturating_add(GUEST_MARGIN_MIB)
+        .saturating_add(primary_missing_mib)
+}
+
+/// Free memory another guest state needs: `made + 1` footprints less what is taken, plus the margin.
+fn next_state_need_mib(made: u64, state_mib: u64, taken_mib: u64) -> u64 {
+    made.saturating_add(1)
+        .saturating_mul(state_mib)
+        .saturating_sub(taken_mib)
+        .saturating_add(GUEST_MARGIN_MIB)
+}
+
+fn file_mib(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len() / (1024 * 1024))
+}
+
+fn warmup_clip() -> Vec<f32> {
+    WARMUP_PCM
+        .chunks_exact(2)
+        .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+        .collect()
+}
+
+/// A guest never moves the process to the CPU: its faulted state is given up instead.
+fn device_fault(role: Role, e: &WhisperError) -> ChunkFailure {
+    match role {
+        Role::Primary => ChunkFailure::DeviceFault(format!("{e} while decoding on the GPU")),
+        Role::Guest => {
+            ChunkFailure::StateLost("GPU fault while decoding beside the default model".into())
+        }
+    }
 }
 
 /// Idle VAD contexts: a request takes one or builds its own, so none waits for another's run.
@@ -370,11 +475,12 @@ struct ParkedModel {
 /// whisper.cpp inference: one context and several states per resident model, one of them active.
 pub struct WhisperBackend {
     pick: DevicePick,
-    /// Set once the GPU failed: every later load runs on the CPU.
-    force_cpu: AtomicBool,
+    role: Role,
+    shared: Arc<DeviceShared>,
+    /// The default model: every fresh GPU load of it is warmed up.
+    warm_model: Option<&'static str>,
     /// The next load tries the original GPU again and falls back to the CPU on any failure.
     retrying: AtomicBool,
-    fell_back_from: Mutex<Option<String>>,
     cpu_threads: i32,
     prompt_style: PromptStyle,
     word_timestamps: BTreeMap<String, String>,
@@ -487,14 +593,30 @@ impl WhisperBackend {
     ) -> WhisperBackend {
         WhisperBackend {
             pick,
-            force_cpu: AtomicBool::new(false),
+            role: Role::Primary,
+            shared: Arc::default(),
+            warm_model: None,
             retrying: AtomicBool::new(false),
-            fell_back_from: Mutex::new(None),
             cpu_threads,
             prompt_style,
             word_timestamps,
             loaded: RwLock::new(None),
             parked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A second backend for the other models, on the same device as this one.
+    fn guest(&self) -> WhisperBackend {
+        WhisperBackend {
+            role: Role::Guest,
+            shared: self.shared.clone(),
+            warm_model: None,
+            ..WhisperBackend::new(
+                self.pick.clone(),
+                self.cpu_threads,
+                self.prompt_style,
+                self.word_timestamps.clone(),
+            )
         }
     }
 
@@ -511,7 +633,7 @@ impl WhisperBackend {
     }
 
     fn current_pick(&self) -> DevicePick {
-        if self.force_cpu.load(Ordering::SeqCst) {
+        if self.shared.force_cpu.load(Ordering::SeqCst) {
             DevicePick::Cpu
         } else {
             self.pick.clone()
@@ -528,9 +650,10 @@ impl WhisperBackend {
     /// Switches the process to the CPU for good and remembers which GPU it left.
     fn fall_back(&self) {
         if let DevicePick::Gpu { name, .. } = &self.pick
-            && !self.force_cpu.swap(true, Ordering::SeqCst)
+            && !self.shared.force_cpu.swap(true, Ordering::SeqCst)
         {
             *self
+                .shared
                 .fell_back_from
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(name.clone());
@@ -574,8 +697,26 @@ impl WhisperBackend {
             .map_err(|e| EngineError::Load(format!("{}: {e}", model.id)))?;
         let mut made = Vec::new();
         let mut deltas = Vec::new();
+        let gated = self.role == Role::Guest && matches!(pick, DevicePick::Gpu { .. });
         for i in 0..states.max(1) {
             let before = Self::free_mib(pick);
+            if gated
+                && i > 0
+                && let Some(free) = before
+            {
+                let need =
+                    next_state_need_mib(i as u64, state_need_mib(model.id), deltas.iter().sum());
+                if free < need {
+                    tracing::info!(
+                        model = model.id,
+                        states = i,
+                        need_mib = need,
+                        free_mib = free,
+                        "not enough free GPU memory for another state"
+                    );
+                    break;
+                }
+            }
             match ctx.create_state() {
                 Ok(s) => {
                     if let (Some(b), Some(a)) = (before, Self::free_mib(pick)) {
@@ -608,6 +749,8 @@ impl WhisperBackend {
             vram_per_state_mib,
             states: made,
             ctx,
+            warmed: AtomicBool::new(false),
+            guest: None,
         })
     }
 
@@ -617,7 +760,8 @@ impl WhisperBackend {
         self.release_if_empty();
     }
 
-    /// Releases the Vulkan devices when no model, active or parked, remains; the caller holds `GGML_INIT`.
+    /// Releases the Vulkan devices when no model, active or parked, remains in either backend;
+    /// the caller holds `GGML_INIT`.
     fn release_if_empty(&self) {
         let none_active = self
             .loaded
@@ -629,8 +773,92 @@ impl WhisperBackend {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_empty();
-        if none_active && none_parked {
+        let empty = none_active && none_parked;
+        let other_holds = match self.role {
+            Role::Primary => {
+                self.shared.primary_resident.store(!empty, Ordering::SeqCst);
+                self.shared.guests.load(Ordering::SeqCst) > 0
+            }
+            Role::Guest => self.shared.primary_resident.load(Ordering::SeqCst),
+        };
+        if empty && !other_holds {
             release_vulkan_devices();
+        }
+    }
+
+    /// Decodes one chunk on `state`; the caller decides what a device fault does to the process.
+    fn decode_on(
+        &self,
+        loaded: &Loaded,
+        state: usize,
+        task: &ChunkTask,
+        abort: &AtomicBool,
+    ) -> Result<ChunkOut, ChunkFailure> {
+        let mut guard = loaded.states[state]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return Err(ChunkFailure::StateLost("state was retired".into()));
+        };
+        let threads = decode_threads(self.cpu_threads, loaded.states.len(), loaded.on_gpu);
+        // Compacted decodes run at offset 0; seek_cs still reports the original span start.
+        let decoded = if task.pieces.len() >= 2 {
+            let compacted = pipeline::compact(&task.audio, &task.pieces);
+            decode_chunk(
+                loaded,
+                st,
+                &compacted.audio,
+                0,
+                &task.opts,
+                task.language.as_deref(),
+                threads,
+                self.prompt_style,
+                abort,
+            )
+            .map(|mut out| {
+                out.segments = pipeline::remap_segments(out.segments, &compacted.map, 0.0);
+                for seg in &mut out.segments {
+                    seg.seek_cs = (task.span.start / 160) as i64;
+                }
+                out
+            })
+        } else {
+            let audio = &task.audio[task.span.start..task.span.end];
+            decode_chunk(
+                loaded,
+                st,
+                audio,
+                task.span.start,
+                &task.opts,
+                task.language.as_deref(),
+                threads,
+                self.prompt_style,
+                abort,
+            )
+        };
+        match decoded {
+            Ok(out) => Ok(out),
+            Err(DecodeFailure::Aborted) => Err(ChunkFailure::Aborted),
+            Err(DecodeFailure::Whisper(WhisperError::GenericError(-7))) => {
+                *guard = None;
+                Err(ChunkFailure::StateLost(
+                    "KV cache allocation failed (-7)".into(),
+                ))
+            }
+            Err(DecodeFailure::Whisper(e)) if loaded.on_gpu && is_device_fault(&e) => {
+                if self.role == Role::Guest {
+                    *guard = None;
+                }
+                Err(device_fault(self.role, &e))
+            }
+            Err(DecodeFailure::Whisper(e)) if loaded.on_gpu && is_transient(&e) => {
+                Err(ChunkFailure::Transient(e.to_string()))
+            }
+            Err(DecodeFailure::Whisper(e)) => Err(ChunkFailure::Failed(e.to_string())),
+            Err(DecodeFailure::Prompt(e)) => Err(ChunkFailure::KeywordsTooLong {
+                needed: e.needed,
+                limit: e.limit,
+            }),
         }
     }
 }
@@ -668,13 +896,40 @@ impl Backend for WhisperBackend {
         } else {
             self.current_pick()
         };
+        // What a guest on a GPU needs and what is free; `None` for every other load.
+        let room =
+            (self.role == Role::Guest && matches!(pick, DevicePick::Gpu { .. })).then(|| {
+                let missing = if self.shared.primary_resident.load(Ordering::SeqCst) {
+                    0
+                } else {
+                    self.shared.primary_need_mib.load(Ordering::SeqCst)
+                };
+                let state = state_need_mib(model.id);
+                let need = guest_need_mib(file_mib(&model.path), state, missing);
+                (need, Self::free_mib(&pick))
+            });
+        let refused = |need_mib, free_mib| EngineError::NoGpuMemory {
+            model: model.id.to_string(),
+            need_mib,
+            free_mib,
+        };
+        if let Some((need, Some(free))) = room
+            && free < need
+        {
+            return Err(refused(need, free));
+        }
+        let guest = (self.role == Role::Guest).then(|| GuestGuard::new(&self.shared));
+        let free_before = (self.role == Role::Primary)
+            .then(|| Self::free_mib(&pick))
+            .flatten();
         let marker = backend_log_marker();
         let mut fell_back = None;
-        let built = match self.build(model, states, &pick) {
+        let mut built = match self.build(model, states, &pick) {
             Ok(b) => {
                 if retrying && b.on_gpu {
-                    self.force_cpu.store(false, Ordering::SeqCst);
+                    self.shared.force_cpu.store(false, Ordering::SeqCst);
                     *self
+                        .shared
                         .fell_back_from
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) = None;
@@ -682,7 +937,8 @@ impl Backend for WhisperBackend {
                 b
             }
             Err(gpu_err)
-                if matches!(pick, DevicePick::Gpu { .. })
+                if self.role == Role::Primary
+                    && matches!(pick, DevicePick::Gpu { .. })
                     && (retrying
                         || is_device_memory_failure(
                             &gpu_err.to_string(),
@@ -706,8 +962,26 @@ impl Backend for WhisperBackend {
                 ));
                 b
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(match room {
+                    Some((need, free))
+                        if is_device_memory_failure(&e.to_string(), &backend_log_since(marker)) =>
+                    {
+                        refused(need, free.unwrap_or(0))
+                    }
+                    _ => e,
+                });
+            }
         };
+        built.guest = guest;
+        if let Some(before) = free_before
+            && built.on_gpu
+            && let Some(after) = Self::free_mib(&pick)
+        {
+            self.shared
+                .primary_need_mib
+                .store(before.saturating_sub(after), Ordering::SeqCst);
+        }
         let report = LoadReport {
             load_ms: started.elapsed().as_millis() as u64,
             states: built.states.len(),
@@ -724,6 +998,9 @@ impl Backend for WhisperBackend {
             "model loaded"
         );
         *self.loaded.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(built));
+        if self.role == Role::Primary {
+            self.shared.primary_resident.store(true, Ordering::SeqCst);
+        }
         Ok(report)
     }
 
@@ -787,6 +1064,7 @@ impl Backend for WhisperBackend {
 
     fn device(&self) -> Option<DeviceStatus> {
         let fell_back_from = self
+            .shared
             .fell_back_from
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -816,81 +1094,81 @@ impl Backend for WhisperBackend {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or_else(|| ChunkFailure::Failed("no model loaded".into()))?;
-        let mut guard = loaded.states[state]
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let Some(st) = guard.as_mut() else {
-            return Err(ChunkFailure::Failed("state was retired".into()));
+        let out = self.decode_on(&loaded, state, task, abort);
+        if self.role == Role::Guest {
+            self.shared.guest_chunks.fetch_add(1, Ordering::SeqCst);
+        }
+        if matches!(out, Err(ChunkFailure::DeviceFault(_))) {
+            self.fall_back();
+        }
+        out
+    }
+
+    fn warm_up(&self, model: &ModelRef, states: usize) {
+        if self.role != Role::Primary || self.warm_model != Some(model.id) {
+            return;
+        }
+        let Some(loaded) = self
+            .loaded
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return;
         };
-        let threads = decode_threads(self.cpu_threads, loaded.states.len(), loaded.on_gpu);
-        // Compacted decodes run at offset 0; seek_cs still reports the original span start.
-        let decoded = if task.pieces.len() >= 2 {
-            let compacted = pipeline::compact(&task.audio, &task.pieces);
-            decode_chunk(
-                &loaded,
-                st,
-                &compacted.audio,
-                0,
-                &task.opts,
-                task.language.as_deref(),
-                threads,
-                self.prompt_style,
-                abort,
-            )
-            .map(|mut out| {
-                out.segments = pipeline::remap_segments(out.segments, &compacted.map, 0.0);
-                for seg in &mut out.segments {
-                    seg.seek_cs = (task.span.start / 160) as i64;
-                }
-                out
-            })
-        } else {
-            let audio = &task.audio[task.span.start..task.span.end];
-            decode_chunk(
-                &loaded,
-                st,
-                audio,
-                task.span.start,
-                &task.opts,
-                task.language.as_deref(),
-                threads,
-                self.prompt_style,
-                abort,
-            )
+        // A reactivated parked copy was warmed when it was built.
+        if !loaded.on_gpu || loaded.warmed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let started = Instant::now();
+        let audio = Arc::new(warmup_clip());
+        let task = ChunkTask {
+            span: Span {
+                start: 0,
+                end: audio.len(),
+            },
+            audio,
+            pieces: Arc::default(),
+            opts: Arc::default(),
+            language: None,
         };
-        match decoded {
-            Ok(out) => Ok(out),
-            Err(DecodeFailure::Aborted) => Err(ChunkFailure::Aborted),
-            Err(DecodeFailure::Whisper(WhisperError::GenericError(-7))) => {
-                // whisper.cpp already freed the KV cache; dropping the state would free it twice.
-                if let Some(s) = guard.take() {
-                    std::mem::forget(s);
-                }
-                Err(ChunkFailure::StateLost(
-                    "KV cache allocation failed (-7)".into(),
-                ))
+        let mut failed = false;
+        for state in 0..states.min(loaded.states.len()) {
+            // Not `run`: a fault here is only a warning, so it must not move the process to the CPU.
+            if let Err(e) = self.decode_on(&loaded, state, &task, &AtomicBool::new(false)) {
+                tracing::warn!(model = model.id, state, error = ?e, "warm-up decode failed");
+                failed = true;
             }
-            Err(DecodeFailure::Whisper(e)) if loaded.on_gpu && is_device_fault(&e) => {
-                self.fall_back();
-                Err(ChunkFailure::DeviceFault(format!(
-                    "{e} while decoding on the GPU"
-                )))
-            }
-            Err(DecodeFailure::Whisper(e)) if loaded.on_gpu && is_transient(&e) => {
-                Err(ChunkFailure::Transient(e.to_string()))
-            }
-            Err(DecodeFailure::Whisper(e)) => Err(ChunkFailure::Failed(e.to_string())),
-            Err(DecodeFailure::Prompt(e)) => Err(ChunkFailure::KeywordsTooLong {
-                needed: e.needed,
-                limit: e.limit,
-            }),
+        }
+        if !failed {
+            tracing::info!(
+                model = model.id,
+                states,
+                ms = started.elapsed().as_millis() as u64,
+                "model warmed up"
+            );
+        }
+    }
+
+    fn recycle_blocked(&self) -> bool {
+        self.role == Role::Primary && self.shared.guests.load(Ordering::SeqCst) > 0
+    }
+
+    fn take_foreign_chunks(&self) -> u64 {
+        match self.role {
+            Role::Primary => self.shared.guest_chunks.swap(0, Ordering::SeqCst),
+            Role::Guest => 0,
         }
     }
 }
 
+/// whisper.cpp inference. With the default model pinned, `sched` only ever sees it and `guests`
+/// runs every other model beside it.
 pub struct WhisperEngine<B: Backend = WhisperBackend> {
     pick: DevicePick,
     sched: Scheduler<B>,
+    guests: Option<Scheduler<B>>,
+    pinned_id: Option<&'static str>,
     vad_path: Option<PathBuf>,
     vad_default: bool,
     vad: VadPool<Box<WhisperVadContext>>,
@@ -901,6 +1179,14 @@ pub struct WhisperEngine<B: Backend = WhisperBackend> {
 struct VadConfig {
     path: Option<PathBuf>,
     default: bool,
+}
+
+#[derive(Default)]
+struct DefaultModel {
+    /// Warmed up after each load.
+    id: Option<&'static str>,
+    /// Kept resident beside the other models.
+    pinned: bool,
 }
 
 impl WhisperEngine {
@@ -915,6 +1201,7 @@ impl WhisperEngine {
                 path: None,
                 default: false,
             },
+            DefaultModel::default(),
         )
     }
 
@@ -925,6 +1212,7 @@ impl WhisperEngine {
         sched_cfg: SchedulerConfig,
         word_timestamps: BTreeMap<String, String>,
         vad: VadConfig,
+        default: DefaultModel,
     ) -> WhisperEngine {
         whisper_rs::install_logging_hooks();
         let gpus = {
@@ -941,10 +1229,16 @@ impl WhisperEngine {
                 tracing::info!(device = %format!("gpu:{index}"), name = %name, "engine device")
             }
         }
-        let backend = WhisperBackend::new(pick.clone(), cpu_threads, prompt_style, word_timestamps);
+        let mut backend =
+            WhisperBackend::new(pick.clone(), cpu_threads, prompt_style, word_timestamps);
+        backend.warm_model = default.id;
+        let pinned_id = default.id.filter(|_| default.pinned);
+        let guests = pinned_id.map(|_| Scheduler::new(backend.guest(), sched_cfg));
         WhisperEngine {
             pick,
             sched: Scheduler::new(backend, sched_cfg),
+            guests,
+            pinned_id,
             vad_path: vad.path,
             vad_default: vad.default,
             vad: VadPool::new(),
@@ -959,6 +1253,16 @@ impl WhisperEngine {
         if cfg.vad.enabled && vad_path.is_none() {
             tracing::warn!(model = %cfg.vad.model, "VAD model not found; VAD is off");
         }
+        let default = registry.resolve(&cfg.engine.default_model);
+        if cfg.engine.pin_default_model
+            && let Err(e) = &default
+        {
+            tracing::warn!(error = %e, "engine.default_model does not resolve; running unpinned");
+        }
+        let default = DefaultModel {
+            id: default.ok().map(|e| e.id),
+            pinned: cfg.engine.pin_default_model,
+        };
         let engine = Self::build(
             cfg.engine.device,
             cfg.engine.cpu_threads,
@@ -972,20 +1276,29 @@ impl WhisperEngine {
                 path: vad_path,
                 default: cfg.vad.enabled,
             },
+            default,
         );
-        engine.sched.configure_residency(
+        engine.configure_residency(
             cfg.engine.max_loaded_models,
             (cfg.engine.idle_unload_secs > 0)
-                .then(|| std::time::Duration::from_secs(cfg.engine.idle_unload_secs)),
+                .then(|| Duration::from_secs(cfg.engine.idle_unload_secs)),
         );
+        if let Some(id) = engine.pinned_id {
+            engine.sched.configure_recycle_quiet(PINNED_RECYCLE_QUIET);
+            // Until the first load measures it: the file plus one decode buffer per state.
+            let need = registry.resolve_installed(id).map_or(0, |(_, path)| {
+                file_mib(&path) + state_need_mib(id) * cfg.engine.states as u64
+            });
+            let shared = &engine.sched.backend().shared;
+            shared.primary_need_mib.store(need, Ordering::SeqCst);
+        }
         if matches!(engine.pick(), DevicePick::Gpu { .. }) {
             engine
                 .sched
                 .configure_recycle(cfg.engine.recycle_after_chunks);
         }
         engine.sched.configure_gpu_retry(
-            (cfg.engine.gpu_retry_secs > 0)
-                .then(|| std::time::Duration::from_secs(cfg.engine.gpu_retry_secs)),
+            (cfg.engine.gpu_retry_secs > 0).then(|| Duration::from_secs(cfg.engine.gpu_retry_secs)),
         );
         engine
     }
@@ -997,12 +1310,57 @@ impl<B: Backend> WhisperEngine<B> {
         WhisperEngine {
             pick: DevicePick::Cpu,
             sched: Scheduler::new(backend, sched_cfg),
+            guests: None,
+            pinned_id: None,
             vad_path: None,
             vad_default: false,
             vad: VadPool::new(),
             vad_failed: AtomicBool::new(false),
             prompt_style: PromptStyle::default(),
         }
+    }
+
+    /// Like `with_backend`, with `pinned_id` held by `primary` and every other model by `guests`.
+    pub fn with_backends(
+        primary: B,
+        guests: B,
+        pinned_id: &'static str,
+        sched_cfg: SchedulerConfig,
+    ) -> WhisperEngine<B> {
+        WhisperEngine {
+            guests: Some(Scheduler::new(guests, sched_cfg)),
+            pinned_id: Some(pinned_id),
+            ..Self::with_backend(primary, sched_cfg)
+        }
+    }
+
+    /// The scheduler that owns model `id`.
+    fn sched_for(&self, id: &str) -> &Scheduler<B> {
+        match &self.guests {
+            Some(guests) if self.pinned_id != Some(id) => guests,
+            _ => &self.sched,
+        }
+    }
+
+    /// With a pinned default, `idle` and the rest of `max_loaded` apply to the other models only.
+    fn configure_residency(&self, max_loaded: usize, idle: Option<Duration>) {
+        match &self.guests {
+            Some(guests) => {
+                self.sched.configure_residency(1, None);
+                guests.configure_residency(max_loaded.saturating_sub(1).max(1), idle);
+            }
+            None => self.sched.configure_residency(max_loaded, idle),
+        }
+    }
+
+    fn run_chunk(&self, req: ChunkRequest) -> Result<ChunkDone, EngineError> {
+        let sched = self.sched_for(req.model.id);
+        let done = sched.run_chunk(req);
+        if !std::ptr::eq(sched, &self.sched) {
+            // Guest chunks count toward the primary's recycle, which may be asleep.
+            self.sched.nudge();
+        }
+        done
     }
 
     pub fn pick(&self) -> &DevicePick {
@@ -1085,6 +1443,37 @@ pub(crate) struct SpeechRegions {
     pub guard: Vec<(f32, f32)>,
 }
 
+/// Adds the guests' report to the primary's; `degraded`, `device` and `recycle_failures` stay the primary's.
+fn merge_guests(report: &mut StatusReport, guests: StatusReport) {
+    report.models.extend(guests.models.into_iter().map(|mut m| {
+        m.chunks_since_recycle = None;
+        m.recycles = None;
+        m
+    }));
+    report.queues.interactive += guests.queues.interactive;
+    report.queues.batch += guests.queues.batch;
+    report.queues.live += guests.queues.live;
+    let after = report
+        .running
+        .iter()
+        .map(|r| r.state + 1)
+        .max()
+        .unwrap_or(0);
+    report
+        .running
+        .extend(guests.running.into_iter().map(|mut r| {
+            r.state += after;
+            r
+        }));
+    report.aborted_chunks += guests.aborted_chunks;
+    // RFC 3339 UTC times order as text.
+    if let Some(e) = guests.last_error
+        && report.last_error.as_ref().is_none_or(|p| p.time < e.time)
+    {
+        report.last_error = Some(e);
+    }
+}
+
 /// Request language wins; otherwise detect per chunk until one yields text, then pin it.
 struct LanguagePin {
     request: Option<String>,
@@ -1112,23 +1501,31 @@ impl LanguagePin {
 
 impl<B: Backend> Transcriber for WhisperEngine<B> {
     fn preload(&self, model: &ModelRef) -> Result<(), EngineError> {
-        self.sched.preload(model.clone())
+        let loaded = self.sched_for(model.id).preload(model.clone());
+        // Leaves a VAD context in the pool for the first request.
+        self.detect_speech(&warmup_clip());
+        loaded
     }
 
     fn load_model(&self, model: &ModelRef) -> Result<(), EngineError> {
-        self.sched.load_model(model.clone())
+        self.sched_for(model.id).load_model(model.clone())
     }
 
     fn unload_model(&self, id: &str) -> Result<bool, EngineError> {
-        self.sched.unload_model(id)
+        self.sched_for(id).unload_model(id)
     }
 
     fn set_deleting(&self, id: &str, on: bool) {
-        self.sched.set_deleting(id, on);
+        self.sched_for(id).set_deleting(id, on);
     }
 
     fn status(&self) -> StatusReport {
-        self.sched.status(self.device_status())
+        let mut report = self.sched.status(self.device_status());
+        if let Some(guests) = &self.guests {
+            merge_guests(&mut report, guests.status(self.device_status()));
+            report.degraded |= !guests.is_alive();
+        }
+        report
     }
 
     fn transcribe(
@@ -1174,7 +1571,7 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
     }
 
     fn run_job_chunk(&self, chunk: &JobChunk) -> Result<ChunkOut, EngineError> {
-        let done = self.sched.run_chunk(ChunkRequest {
+        let done = self.run_chunk(ChunkRequest {
             request_id: chunk.job_id.clone(),
             lane: Lane::Batch,
             model: chunk.model.clone(),
@@ -1190,7 +1587,7 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
             last: chunk.last,
             cancel: chunk.cancel.clone(),
         })?;
-        self.sched.record_request(
+        self.sched_for(chunk.model.id).record_request(
             chunk.model.id,
             done.run_secs,
             chunk.span.len() as f64 / f64::from(crate::audio::SAMPLE_RATE),
@@ -1245,7 +1642,7 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
                 return Err(EngineError::Cancelled);
             }
             let used = lang.for_chunk();
-            let done = self.sched.run_chunk(ChunkRequest {
+            let done = self.run_chunk(ChunkRequest {
                 request_id: req.id.clone(),
                 lane: req.lane,
                 model: req.model.clone(),
@@ -1356,7 +1753,7 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
         result.segments = segments;
         result.repetitions = repetitions;
         result.queue_wait_secs = queue_wait;
-        self.sched.record_request(
+        self.sched_for(req.model.id).record_request(
             req.model.id,
             run_secs,
             audio.len() as f64 / f64::from(crate::audio::SAMPLE_RATE),
@@ -2217,5 +2614,514 @@ mod tests {
         let out = splice_repair(vec![early], vec![rep], 4.5, 6.0);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].text, "fresh");
+    }
+
+    #[test]
+    fn a_guest_load_needs_its_file_one_state_the_margin_and_the_missing_default() {
+        assert_eq!(guest_need_mib(0, 600, 0), 1112);
+        assert_eq!(guest_need_mib(2951, 1800, 0), 5263);
+        assert_eq!(guest_need_mib(2951, 1800, 2700), 7963);
+        assert_eq!(guest_need_mib(u64::MAX, 600, 1), u64::MAX);
+        assert_eq!(guest_need_mib(1, 600, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn one_decode_state_is_sized_by_the_model_it_derives_from() {
+        for (id, mib) in [
+            ("large-v1", 1800),
+            ("large-v2", 1800),
+            ("large-v3", 1800),
+            ("large-v3-q5_0", 1800),
+            ("large-v3-turbo", 1000),
+            ("large-v3-turbo-q8_0", 1000),
+            ("medium", 1200),
+            ("medium.en", 1200),
+            ("medium.en-q5_0", 1200),
+            ("small", 600),
+            ("base.en", 600),
+            ("tiny-q5_1", 600),
+        ] {
+            assert_eq!(state_need_mib(id), mib, "{id}");
+        }
+    }
+
+    #[test]
+    fn another_guest_state_needs_every_footprint_less_what_is_taken_plus_the_margin() {
+        assert_eq!(next_state_need_mib(1, 1800, 1176), 2936);
+        assert_eq!(next_state_need_mib(2, 600, 900), 1412);
+        assert_eq!(next_state_need_mib(1, 600, 0), 1712);
+        assert_eq!(next_state_need_mib(1, 600, 5000), 512);
+        assert_eq!(next_state_need_mib(u64::MAX, 600, 0), u64::MAX);
+    }
+
+    #[test]
+    fn the_warm_up_clip_is_three_seconds_of_sound() {
+        let clip = warmup_clip();
+        assert_eq!(clip.len(), 3 * 16_000);
+        assert!(clip.iter().all(|s| (-1.0..=1.0).contains(s)));
+        assert!(clip.iter().any(|s| s.abs() > 0.1));
+    }
+
+    #[test]
+    fn a_device_fault_moves_the_primary_to_the_cpu_and_costs_a_guest_its_state() {
+        let e = WhisperError::GenericError(-100);
+        assert!(matches!(
+            device_fault(Role::Primary, &e),
+            ChunkFailure::DeviceFault(m) if m.ends_with(" while decoding on the GPU")
+        ));
+        assert_eq!(
+            device_fault(Role::Guest, &e),
+            ChunkFailure::StateLost("GPU fault while decoding beside the default model".into())
+        );
+    }
+
+    fn cpu_backend() -> WhisperBackend {
+        WhisperBackend::new(DevicePick::Cpu, 1, PromptStyle::default(), BTreeMap::new())
+    }
+
+    #[test]
+    fn a_guest_holds_the_recycle_and_only_the_primary_takes_its_chunks() {
+        let primary = cpu_backend();
+        let guest = primary.guest();
+        assert!(!primary.recycle_blocked());
+        let held = GuestGuard::new(&guest.shared);
+        assert!(primary.recycle_blocked());
+        assert!(!guest.recycle_blocked());
+        drop(held);
+        assert!(!primary.recycle_blocked());
+        guest.shared.guest_chunks.store(3, Ordering::SeqCst);
+        assert_eq!(guest.take_foreign_chunks(), 0);
+        assert_eq!(primary.take_foreign_chunks(), 3);
+        assert_eq!(primary.take_foreign_chunks(), 0);
+    }
+
+    #[test]
+    fn a_failed_guest_load_is_not_counted_and_a_fallback_reaches_the_guest() {
+        let primary = WhisperBackend::new(
+            DevicePick::Gpu {
+                index: 0,
+                name: "g".into(),
+            },
+            1,
+            PromptStyle::default(),
+            BTreeMap::new(),
+        );
+        let guest = primary.guest();
+        primary.fall_back();
+        assert_eq!(guest.current_pick(), DevicePick::Cpu);
+        assert_eq!(guest.device().unwrap().fell_back_from.as_deref(), Some("g"));
+        let missing = ModelRef {
+            id: "small",
+            path: "/nonexistent/ggml-small.bin".into(),
+        };
+        assert!(matches!(guest.load(&missing, 1), Err(EngineError::Load(_))));
+        assert_eq!(guest.shared.guests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    #[ignore = "needs base weights"]
+    fn a_retired_state_reports_state_lost_for_every_role() {
+        if !std::env::var("HARK_MODEL_TESTS").is_ok_and(|v| v == "1") {
+            eprintln!("skipped: set HARK_MODEL_TESTS=1 to run model-backed tests");
+            return;
+        }
+        let mut cfg = Config::default();
+        if let Ok(dir) = std::env::var("HARK_TEST_MODELS_DIR") {
+            cfg.models.extra_dirs = vec![dir];
+        }
+        let (_, path) = Registry::from_config(&cfg)
+            .resolve_installed("base")
+            .expect("base installed in HARK_TEST_MODELS_DIR (default ~/.config/Wspr/models)");
+        let model = ModelRef { id: "base", path };
+        let primary = cpu_backend();
+        let task = ChunkTask {
+            audio: Arc::new(warmup_clip()),
+            span: Span {
+                start: 0,
+                end: 48_000,
+            },
+            pieces: Arc::default(),
+            opts: Arc::default(),
+            language: None,
+        };
+        for backend in [primary.guest(), primary] {
+            backend.load(&model, 1).unwrap();
+            let loaded = backend.loaded.read().unwrap().clone().unwrap();
+            *loaded.states[0].lock().unwrap() = None;
+            assert_eq!(
+                backend.run(0, &task, &AtomicBool::new(false)).unwrap_err(),
+                ChunkFailure::StateLost("state was retired".into())
+            );
+        }
+    }
+}
+
+/// Routing and status with a pinned default, over fake backends.
+#[cfg(test)]
+mod pinned_tests {
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    use super::*;
+    use crate::scheduler::LastError;
+
+    const WAIT: Duration = Duration::from_secs(3);
+
+    struct Gate {
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl Gate {
+        /// The gate to plant, the signal that it was reached, and the handle that opens it.
+        fn new() -> (Gate, Receiver<()>, Sender<()>) {
+            let (entered, seen) = mpsc::channel();
+            let (open, release) = mpsc::channel();
+            (Gate { entered, release }, seen, open)
+        }
+
+        fn wait(slot: &Mutex<Option<Gate>>) {
+            let gate = slot.lock().unwrap().take();
+            if let Some(g) = gate {
+                g.entered.send(()).unwrap();
+                g.release.recv_timeout(WAIT).expect("the gate opens");
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        events: Mutex<Vec<String>>,
+        load_gate: Mutex<Option<Gate>>,
+        run_gate: Mutex<Option<Gate>>,
+        no_room: AtomicBool,
+        lose_states: AtomicBool,
+    }
+
+    impl Fake {
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn push(&self, e: String) {
+            self.events.lock().unwrap().push(e);
+        }
+    }
+
+    impl Backend for Fake {
+        fn load(&self, m: &ModelRef, states: usize) -> Result<LoadReport, EngineError> {
+            Gate::wait(&self.load_gate);
+            self.push(format!("load {}", m.id));
+            if self.no_room.load(Ordering::SeqCst) {
+                return Err(EngineError::NoGpuMemory {
+                    model: m.id.into(),
+                    need_mib: 4063,
+                    free_mib: 900,
+                });
+            }
+            Ok(LoadReport {
+                load_ms: 7,
+                states,
+                vram_per_state_mib: None,
+                fell_back: None,
+            })
+        }
+        fn unload(&self) {
+            self.push("unload".into());
+        }
+        fn park(&self) {
+            self.push("park".into());
+        }
+        fn evict(&self, id: &str) {
+            self.push(format!("evict {id}"));
+        }
+        fn drop_active(&self) {
+            self.push("drop_active".into());
+        }
+        fn run(
+            &self,
+            _state: usize,
+            _task: &ChunkTask,
+            _abort: &AtomicBool,
+        ) -> Result<ChunkOut, ChunkFailure> {
+            Gate::wait(&self.run_gate);
+            if self.lose_states.load(Ordering::SeqCst) {
+                return Err(ChunkFailure::StateLost("gone".into()));
+            }
+            Ok(ChunkOut::default())
+        }
+    }
+
+    fn model(id: &'static str) -> ModelRef {
+        ModelRef {
+            id,
+            path: format!("/models/{id}.bin").into(),
+        }
+    }
+
+    fn pinned(primary: Fake, guests: Fake) -> WhisperEngine<Fake> {
+        WhisperEngine::with_backends(
+            primary,
+            guests,
+            "base",
+            SchedulerConfig {
+                states: 1,
+                max_interactive_waiting: 8,
+            },
+        )
+    }
+
+    fn guest_backend(e: &WhisperEngine<Fake>) -> &Fake {
+        e.guests.as_ref().expect("pinned").backend()
+    }
+
+    fn say(e: &WhisperEngine<Fake>, id: &'static str) -> Result<Transcription, EngineError> {
+        e.transcribe(&model(id), &vec![0.0; 32_000], &DecodeOptions::default())
+    }
+
+    fn resident(e: &WhisperEngine<Fake>) -> Vec<(String, bool)> {
+        e.status()
+            .models
+            .into_iter()
+            .map(|m| (m.id, m.active))
+            .collect()
+    }
+
+    fn entry(id: &str) -> (String, bool) {
+        (id.to_string(), true)
+    }
+
+    fn until_resident(e: &WhisperEngine<Fake>, want: &[(String, bool)]) {
+        let end = Instant::now() + WAIT;
+        while resident(e) != want {
+            assert!(Instant::now() < end, "still {:?}", resident(e));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_guest_runs_beside_the_busy_default_which_stays_active() {
+        let (run_gate, running, finish) = Gate::new();
+        let (load_gate, loading, loaded) = Gate::new();
+        let e = pinned(
+            Fake {
+                run_gate: Mutex::new(Some(run_gate)),
+                ..Fake::default()
+            },
+            Fake {
+                load_gate: Mutex::new(Some(load_gate)),
+                ..Fake::default()
+            },
+        );
+        e.preload(&model("base")).unwrap();
+        std::thread::scope(|s| {
+            let default = s.spawn(|| say(&e, "base"));
+            running.recv_timeout(WAIT).unwrap();
+            assert_eq!(resident(&e), [entry("base")]);
+            let guest = s.spawn(|| say(&e, "small"));
+            loading.recv_timeout(WAIT).unwrap();
+            assert_eq!(resident(&e), [entry("base")]);
+            loaded.send(()).unwrap();
+            guest.join().unwrap().unwrap();
+            assert!(!default.is_finished(), "the default is still decoding");
+            let status = e.status();
+            assert_eq!(resident(&e), [entry("base"), entry("small")]);
+            assert_eq!(status.models[0].chunks_since_recycle, Some(0));
+            assert_eq!(status.models[1].chunks_since_recycle, None);
+            assert_eq!(status.models[1].recycles, None);
+            let running: Vec<_> = status
+                .running
+                .iter()
+                .map(|r| (r.state, r.status, r.model.clone()))
+                .collect();
+            assert_eq!(
+                running,
+                [(0, "running", Some("base".to_string())), (1, "idle", None)]
+            );
+            finish.send(()).unwrap();
+            default.join().unwrap().unwrap();
+        });
+        assert_eq!(resident(&e), [entry("base"), entry("small")]);
+        assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
+        assert_eq!(guest_backend(&e).events(), ["unload", "load small"]);
+    }
+
+    #[test]
+    fn an_idle_guest_leaves_and_the_pinned_default_stays() {
+        let e = pinned(Fake::default(), Fake::default());
+        e.configure_residency(1, Some(Duration::from_millis(40)));
+        e.preload(&model("base")).unwrap();
+        say(&e, "small").unwrap();
+        until_resident(&e, &[entry("base")]);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(resident(&e), [entry("base")]);
+        assert_eq!(
+            guest_backend(&e).events(),
+            ["unload", "load small", "drop_active"]
+        );
+        assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
+    }
+
+    #[test]
+    fn max_loaded_models_counts_the_default_and_always_leaves_room_for_one_other() {
+        for (max_loaded, want) in [(1, 1), (2, 1), (3, 2)] {
+            let e = pinned(Fake::default(), Fake::default());
+            e.configure_residency(max_loaded, None);
+            e.preload(&model("base")).unwrap();
+            for id in ["small", "medium", "large-v3"] {
+                say(&e, id).unwrap();
+            }
+            say(&e, "base").unwrap();
+            let ids: Vec<_> = resident(&e).into_iter().map(|m| m.0).collect();
+            assert_eq!(ids[0], "base", "{ids:?}");
+            assert_eq!(ids[1], "large-v3", "{ids:?}");
+            assert_eq!(ids.len(), 1 + want, "{max_loaded}: {ids:?}");
+            assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
+        }
+    }
+
+    #[test]
+    fn a_guest_refused_for_gpu_memory_leaves_the_default_alone() {
+        let e = pinned(
+            Fake::default(),
+            Fake {
+                no_room: AtomicBool::new(true),
+                ..Fake::default()
+            },
+        );
+        e.preload(&model("base")).unwrap();
+        let want = "not enough free GPU memory to load small beside the default model: needs about 4063 MiB, 900 MiB free; try again later or use the default model";
+        for err in [
+            say(&e, "small").unwrap_err(),
+            e.load_model(&model("small")).unwrap_err(),
+        ] {
+            assert!(matches!(err, EngineError::NoGpuMemory { .. }), "{err:?}");
+            assert_eq!(err.to_string(), want);
+        }
+        let status = e.status();
+        assert!(!status.degraded);
+        assert_eq!(status.last_error.unwrap().message, want);
+        assert_eq!(resident(&e), [entry("base")]);
+        say(&e, "base").unwrap();
+        assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
+    }
+
+    #[test]
+    fn a_guest_losing_its_states_never_changes_the_default() {
+        let e = pinned(
+            Fake::default(),
+            Fake {
+                lose_states: AtomicBool::new(true),
+                ..Fake::default()
+            },
+        );
+        e.preload(&model("base")).unwrap();
+        let before = e.status().models.remove(0);
+        match say(&e, "small") {
+            Err(EngineError::Run(m)) => {
+                assert_eq!(m, "not enough memory for this model, try a smaller one")
+            }
+            other => panic!("{other:?}"),
+        }
+        until_resident(&e, &[entry("base")]);
+        let status = e.status();
+        assert_eq!(status.models[0].states, before.states);
+        assert_eq!(status.models[0].load_ms, before.load_ms);
+        assert!(!status.degraded);
+        say(&e, "base").unwrap();
+        assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
+    }
+
+    #[test]
+    fn unload_and_delete_reach_the_scheduler_that_holds_the_model() {
+        let e = pinned(Fake::default(), Fake::default());
+        e.preload(&model("base")).unwrap();
+        say(&e, "small").unwrap();
+        e.set_deleting("small", true);
+        assert!(matches!(
+            say(&e, "small"),
+            Err(EngineError::ModelBusy(id)) if id == "small"
+        ));
+        say(&e, "base").unwrap();
+        e.set_deleting("small", false);
+        assert!(e.unload_model("small").unwrap());
+        assert_eq!(resident(&e), [entry("base")]);
+        say(&e, "small").unwrap();
+        assert!(e.unload_model("base").unwrap(), "an admin may unload it");
+        assert_eq!(resident(&e), [entry("small")]);
+        assert!(!e.unload_model("medium").unwrap());
+        e.set_deleting("base", true);
+        assert!(matches!(say(&e, "base"), Err(EngineError::ModelBusy(_))));
+    }
+
+    #[test]
+    fn a_gone_guest_dispatcher_makes_status_degraded() {
+        let e = pinned(Fake::default(), Fake::default());
+        e.preload(&model("base")).unwrap();
+        assert!(!e.status().degraded);
+        e.guests.as_ref().unwrap().stop_dispatcher();
+        assert!(e.status().degraded);
+        say(&e, "base").unwrap();
+    }
+
+    #[test]
+    fn without_pinning_one_scheduler_takes_every_model() {
+        let e = WhisperEngine::with_backend(
+            Fake::default(),
+            SchedulerConfig {
+                states: 1,
+                max_interactive_waiting: 8,
+            },
+        );
+        say(&e, "base").unwrap();
+        say(&e, "small").unwrap();
+        assert_eq!(resident(&e), [entry("small")]);
+    }
+
+    #[test]
+    fn merged_status_renumbers_states_sums_counts_and_keeps_the_newer_error() {
+        let row = |state| crate::scheduler::RunningStatus {
+            state,
+            status: "idle",
+            lane: None,
+            request_id: None,
+            model: None,
+            chunk: None,
+        };
+        let error = |message: &str, time: &str| {
+            Some(LastError {
+                message: message.into(),
+                time: time.into(),
+            })
+        };
+        let side = |running: Vec<usize>, n: usize, last_error| StatusReport {
+            running: running.into_iter().map(row).collect(),
+            queues: crate::scheduler::QueueDepths {
+                interactive: n,
+                batch: n + 1,
+                live: n + 2,
+            },
+            aborted_chunks: n as u64,
+            recycle_failures: n as u64,
+            last_error,
+            ..StatusReport::default()
+        };
+        // The primary's state 0 was retired, so only state 1 is listed.
+        let mut merged = side(vec![1], 1, error("old", "2026-01-01T00:00:00Z"));
+        merge_guests(
+            &mut merged,
+            side(vec![0, 1], 2, error("new", "2026-01-01T00:00:01Z")),
+        );
+        let states: Vec<_> = merged.running.iter().map(|r| r.state).collect();
+        assert_eq!(states, [1, 2, 3]);
+        let q = &merged.queues;
+        assert_eq!((q.interactive, q.batch, q.live), (3, 5, 7));
+        assert_eq!(merged.aborted_chunks, 3);
+        assert_eq!(merged.recycle_failures, 1);
+        assert_eq!(merged.last_error.as_ref().unwrap().message, "new");
+        merge_guests(
+            &mut merged,
+            side(vec![], 0, error("older", "2025-01-01T00:00:00Z")),
+        );
+        assert_eq!(merged.last_error.unwrap().message, "new");
     }
 }

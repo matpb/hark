@@ -3,6 +3,7 @@
 - `jfk.wav`: 11 s, 16 kHz mono PCM, JFK inaugural address excerpt.
   Source: https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav
   SHA-256: `59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e`
+- `../../assets/warmup.s16le`: the first 3 s of `jfk.wav` as raw 16 kHz mono s16le (public domain speech), built into the binary for the warm-up decode.
 - `test-config.toml`: config used by `scripts/test.sh`; listens on 127.0.0.1:18797 so it never collides with a real install on 8797.
 - `jfk.txt`: reference text for `jfk.wav`, part of the parity corpus.
 - `librispeech/`: ten LibriSpeech test-clean utterances (`<utt-id>.flac`) and `references.txt` (`<utt-id> <TRANSCRIPT>`).

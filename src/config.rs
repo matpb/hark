@@ -111,6 +111,8 @@ pub struct EngineConfig {
     pub states: usize,
     pub max_loaded_models: usize,
     pub idle_unload_secs: u64,
+    /// Keeps the default model resident; other models run beside it and idle out on their own.
+    pub pin_default_model: bool,
     pub cpu_threads: i32,
     /// After a GPU fallback, how often an idle daemon tries to go back to the GPU; 0 = never.
     pub gpu_retry_secs: u64,
@@ -129,6 +131,7 @@ impl Default for EngineConfig {
             states: 2,
             max_loaded_models: 1,
             idle_unload_secs: 900,
+            pin_default_model: false,
             cpu_threads: 8,
             gpu_retry_secs: 600,
             recycle_after_chunks: 500,
@@ -596,6 +599,7 @@ mod tests {
         assert_eq!(c.engine.states, 2);
         assert_eq!(c.engine.max_loaded_models, 1);
         assert_eq!(c.engine.idle_unload_secs, 900);
+        assert!(!c.engine.pin_default_model);
         assert_eq!(c.engine.cpu_threads, 8);
         assert_eq!(c.models.dir, default_models_dir());
         assert_eq!(c.models.extra_dirs, vec![format!("{}/models", wspr_dir())]);
@@ -758,6 +762,8 @@ mod tests {
         assert!(Config::from_toml("[engine]\nmax_loaded_models = 9").is_err());
         assert!(Config::from_toml("[engine]\nmax_loaded_models = 2\nidle_unload_secs = 0").is_ok());
         assert!(Config::from_toml("[server]\nmax_upload_mb = 99999").is_err());
+        let c = Config::from_toml("[engine]\npin_default_model = true").unwrap();
+        assert!(c.engine.pin_default_model);
     }
 
     #[test]

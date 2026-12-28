@@ -1,0 +1,32 @@
+diff --git a/build.rs b/build.rs
+index e2cc0d1..d3415cd 100644
+--- a/build.rs
++++ b/build.rs
+@@ -120,6 +120,7 @@ fn main() {
+                 "MIDMEETING PATCH: kv cache ctx",
+                 "MIDMEETING PATCH: unwind guard",
+                 "MIDMEETING PATCH: load failure frees",
++                "HARK PATCH: kv failure keeps state",
+                 &backend_exception_define,
+             ],
+         ),
+diff --git a/whisper.cpp/src/whisper.cpp b/whisper.cpp/src/whisper.cpp
+index a4c4889..c0ca269 100644
+--- a/whisper.cpp/src/whisper.cpp
++++ b/whisper.cpp/src/whisper.cpp
+@@ -7169,6 +7169,7 @@ static int whisper_full_with_state_impl(
+                     WHISPER_LOG_DEBUG("%s: recreating KV cache: n_decoders_cur = %d\n", __func__, n_decoders_cur);
+ 
+                     whisper_kv_cache_free(state->kv_self);
++                    state->kv_self.buffer = nullptr; // HARK PATCH: kv failure keeps state
+ 
+                     // overallocate to workaround KV cache fragmentation issues
+                     const int factor = n_decoders_cur > 1 ? n_decoders_cur + 2 : 1;
+@@ -7178,7 +7179,6 @@ static int whisper_full_with_state_impl(
+                                 ctx->model.hparams.n_text_layer,
+                                 GGML_PAD(ctx->model.hparams.n_text_ctx, 256)*factor)) {
+                         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
+-                        whisper_free_state(state);
+                         return -7;
+                     }
+ 

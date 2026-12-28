@@ -120,6 +120,7 @@ fn main() {
                 "MIDMEETING PATCH: kv cache ctx",
                 "MIDMEETING PATCH: unwind guard",
                 "MIDMEETING PATCH: load failure frees",
+                "HARK PATCH: kv failure keeps state",
                 &backend_exception_define,
             ],
         ),

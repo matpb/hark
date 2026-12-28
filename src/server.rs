@@ -827,6 +827,18 @@ fn engine_error(e: EngineError, request_id: &str) -> ApiError {
         EngineError::KeywordsTooLong { .. } => {
             ApiError::invalid("keywords", "keywords_too_long", e.to_string())
         }
+        EngineError::NoGpuMemory { .. } => {
+            tracing::warn!(request_id, detail = %e, "no GPU memory for the model");
+            ApiError {
+                retry_after: Some(30),
+                ..ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "insufficient_gpu_memory",
+                    e.to_string(),
+                )
+            }
+        }
         EngineError::Run(detail) => {
             let detail = strip_paths(&detail);
             tracing::warn!(request_id, detail = %detail, "transcription failed");
@@ -3303,6 +3315,85 @@ mod tests {
             };
             assert!(msg.contains(want), "{mode}: {msg}");
         }
+    }
+
+    /// The default model loads; every other one is refused for GPU memory.
+    struct NoRoom;
+    impl crate::scheduler::Backend for NoRoom {
+        fn load(
+            &self,
+            m: &ModelRef,
+            states: usize,
+        ) -> Result<crate::scheduler::LoadReport, EngineError> {
+            if m.id != "base" {
+                return Err(EngineError::NoGpuMemory {
+                    model: m.id.into(),
+                    need_mib: 4063,
+                    free_mib: 900,
+                });
+            }
+            Ok(crate::scheduler::LoadReport {
+                load_ms: 1,
+                states,
+                ..Default::default()
+            })
+        }
+        fn unload(&self) {}
+        fn run(
+            &self,
+            _state: usize,
+            _task: &crate::scheduler::ChunkTask,
+            _abort: &std::sync::atomic::AtomicBool,
+        ) -> Result<crate::scheduler::ChunkOut, crate::scheduler::ChunkFailure> {
+            Ok(crate::scheduler::ChunkOut::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_with_no_room_beside_the_default_is_a_503_to_retry() {
+        let engine = Arc::new(crate::engine::WhisperEngine::with_backends(
+            NoRoom,
+            NoRoom,
+            "base",
+            crate::scheduler::SchedulerConfig {
+                states: 1,
+                max_interactive_waiting: 4,
+            },
+        ));
+        let app = router(test_state(
+            "no-room",
+            Config::default(),
+            engine,
+            VocabularyStore::new(&Default::default()),
+        ));
+        let small = std::env::temp_dir().join(format!(
+            "hark-server-test-{}-no-room/ggml-small.bin",
+            std::process::id()
+        ));
+        std::fs::write(small, b"fake").unwrap();
+        let w = wav(16000, 32000);
+        let ask = |model: &'static [u8]| multipart(&[("file", &w), ("model", model)]);
+        let load = Request::post("/hark/v1/models/small/load")
+            .body(Body::empty())
+            .unwrap();
+        for req in [ask(b"small"), load] {
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers()["retry-after"], "30");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                v["error"],
+                serde_json::json!({
+                    "message": "not enough free GPU memory to load small beside the default model: needs about 4063 MiB, 900 MiB free; try again later or use the default model",
+                    "type": "server_error",
+                    "param": null,
+                    "code": "insufficient_gpu_memory",
+                })
+            );
+        }
+        let (status, _, text) = call(app, ask(b"base")).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -361,6 +362,74 @@ fn idle_unload_frees_the_model_and_the_next_request_reports_the_reload() {
         "{s}"
     );
     assert!(s["models"][0]["load_ms"].as_u64().unwrap() > 0, "{s}");
+}
+
+#[test]
+fn the_pinned_default_stays_warm_while_another_model_comes_and_goes() {
+    if !model_tests_enabled() {
+        return;
+    }
+    let wav = std::fs::read(JFK).unwrap();
+    let d = start_with_models(
+        "pinned",
+        "[engine]\ndefault_model = \"base\"\nstates = 1\npreload = true\nidle_unload_secs = 2\npin_default_model = true\n",
+        &[],
+    );
+    let resident = || -> Vec<(String, bool)> {
+        status(&d)["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["id"].as_str().unwrap().to_string(),
+                    m["active"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let only_base = [("base".to_string(), true)];
+    let timed = || {
+        let t = Instant::now();
+        let r = d.transcribe(&wav, "base");
+        assert_eq!(r.status, 200, "{}\n{}", r.body, d.log());
+        t.elapsed()
+    };
+    assert_eq!(resident(), only_base);
+    let first = timed();
+    let later: Vec<Duration> = (0..4).map(|_| timed()).collect();
+    assert!(
+        first <= later[3] + Duration::from_millis(300),
+        "first {first:?}, later {later:?}\n{}",
+        d.log()
+    );
+
+    std::thread::scope(|s| {
+        let small = s.spawn(|| d.transcribe(&wav, "small"));
+        while !small.is_finished() {
+            assert_eq!(resident()[0], only_base[0]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let r = small.join().unwrap();
+        assert_eq!(r.status, 200, "{}\n{}", r.body, d.log());
+    });
+    assert_eq!(
+        resident(),
+        [("base".to_string(), true), ("small".to_string(), true)]
+    );
+    let deadline = Instant::now() + Duration::from_secs(7);
+    while resident() != only_base {
+        assert!(Instant::now() < deadline, "still loaded: {}", status(&d));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(resident(), only_base, "the default never idles out");
+    assert_eq!(
+        d.log().matches("model warmed up").count(),
+        usize::from(status(&d)["device"]["name"] != "cpu"),
+        "only the default is warmed up, once\n{}",
+        d.log()
+    );
 }
 
 #[test]

@@ -1867,6 +1867,58 @@ mod tests {
         m.stop();
     }
 
+    struct NoRoom;
+
+    impl Transcriber for NoRoom {
+        fn transcribe(
+            &self,
+            _m: &ModelRef,
+            _a: &[f32],
+            _o: &DecodeOptions,
+        ) -> Result<Transcription, EngineError> {
+            Err(EngineError::NoGpuMemory {
+                model: "small".into(),
+                need_mib: 1600,
+                free_mib: 12,
+            })
+        }
+    }
+
+    #[test]
+    fn a_job_refused_for_gpu_memory_fails_with_the_message() {
+        let (m, base) = manager("no-gpu-room", Arc::new(NoRoom));
+        let wav = base.join("n.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+        for _ in 0..(16000 * 3) {
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+        m.start();
+        let rec = m
+            .submit(
+                "job_nnnnnnnnnnnnnnnn".into(),
+                opts(),
+                Source::Path {
+                    path: wav.display().to_string(),
+                },
+            )
+            .unwrap();
+        let done = wait_for(&m, &rec.id, Status::Failed);
+        assert_eq!(
+            done.error.as_deref(),
+            Some(
+                "not enough free GPU memory to load small beside the default model: needs about 1600 MiB, 12 MiB free; try again later or use the default model"
+            )
+        );
+        m.stop();
+    }
+
     #[test]
     fn cancel_then_delete_and_result_of_unfinished_jobs() {
         let gate = Arc::new(AtomicBool::new(false));

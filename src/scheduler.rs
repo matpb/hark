@@ -20,6 +20,8 @@ const RTF_WINDOW: usize = 50;
 const TYPICAL_REQUEST_SECS: f64 = 10.0;
 /// How often the dispatcher looks for cancelled requests while work exists.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
+/// How often a due recycle that has to wait is looked at again.
+const RECYCLE_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -139,6 +141,16 @@ pub trait Backend: Send + Sync + 'static {
     /// Total GPU devices destroyed so far, when the backend counts them.
     fn devices_released(&self) -> Option<u64> {
         None
+    }
+    /// Decodes a short clip on each state of a model just loaded, before it is reported ready.
+    fn warm_up(&self, _model: &ModelRef, _states: usize) {}
+    /// True while another user holds the GPU device, so a recycle could not destroy it.
+    fn recycle_blocked(&self) -> bool {
+        false
+    }
+    /// Chunks other users of the GPU device decoded since the last call.
+    fn take_foreign_chunks(&self) -> u64 {
+        0
     }
     fn run(
         &self,
@@ -329,7 +341,7 @@ pub struct ModelStatus {
     pub realtime_factor: Option<f64>,
     /// Size of the model file on disk.
     pub file_mib: Option<u64>,
-    /// `true` for the model serving requests, `false` for one kept resident (`max_loaded_models` above 1).
+    /// `true` for a model serving requests, `false` for one kept resident (`max_loaded_models` above 1).
     pub active: bool,
     /// `preload`, `request`, `admin`, `reload_after_idle`, `device_fallback`, `gpu_retry` or `recycle`.
     pub last_load_reason: &'static str,
@@ -437,6 +449,10 @@ pub struct Core {
     recycle_failures: u64,
     /// Past twice the threshold: no new chunk starts until running ones finish and the device is recycled.
     draining: bool,
+    /// Another user holds the GPU device: no recycle until it leaves.
+    recycle_held: bool,
+    /// How long the active model must be unused before an idle recycle.
+    recycle_quiet: Duration,
     #[cfg(test)]
     panic_next_dispatch: Arc<AtomicBool>,
 }
@@ -474,6 +490,8 @@ impl Core {
             recycles: 0,
             recycle_failures: 0,
             draining: false,
+            recycle_held: false,
+            recycle_quiet: Duration::ZERO,
             #[cfg(test)]
             panic_next_dispatch: Arc::new(AtomicBool::new(false)),
         }
@@ -490,6 +508,23 @@ impl Core {
     /// Recreates the GPU device after `after` decoded chunks; 0 turns it off.
     pub fn set_recycle(&mut self, after: u64) {
         self.recycle_after = after;
+    }
+
+    /// The idle recycle waits until the active model has been unused this long; the hard limit does not.
+    pub fn set_recycle_quiet(&mut self, quiet: Duration) {
+        self.recycle_quiet = quiet;
+    }
+
+    /// What the other users of the GPU device did: whether they still hold it, and the chunks they decoded.
+    fn note_shared_device(&mut self, held: bool, foreign_chunks: u64) {
+        self.recycle_held = held;
+        if !self.degraded {
+            self.chunks_since_recycle = self.chunks_since_recycle.saturating_add(foreign_chunks);
+        }
+    }
+
+    fn recycle_due(&self) -> bool {
+        self.recycle_after > 0 && !self.degraded && self.chunks_since_recycle >= self.recycle_after
     }
 
     fn mark_degraded(&mut self) {
@@ -701,7 +736,23 @@ impl Core {
             }
             _ => None,
         };
-        [reserved, poll, idle, retry].into_iter().flatten().min()
+        let recycle = match &self.model {
+            ModelState::Ready(r)
+                if self.recycle_due() && (self.recycle_held || !self.recycle_quiet.is_zero()) =>
+            {
+                let quiet_left = (r.last_used + self.recycle_quiet).saturating_duration_since(now);
+                Some(if self.recycle_held || quiet_left.is_zero() {
+                    RECYCLE_POLL
+                } else {
+                    quiet_left.clamp(CANCEL_POLL, RECYCLE_POLL)
+                })
+            }
+            _ => None,
+        };
+        [reserved, poll, idle, retry, recycle]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Once the retry interval passed and nothing runs, reloads the active model on the original GPU.
@@ -803,14 +854,14 @@ impl Core {
     fn start_recycle(&mut self, actions: &mut Vec<Action>) {
         self.draining = false;
         let n = self.recycle_after;
-        if n == 0 || self.degraded || self.chunks_since_recycle < n {
+        if !self.recycle_due() || self.recycle_held {
             return;
         }
-        if !matches!(self.model, ModelState::Ready(_))
-            || self.reload_pending
-            || self.pending_unload
-            || !self.unload_reqs.is_empty()
-        {
+        let ModelState::Ready(ready) = &self.model else {
+            return;
+        };
+        let quiet = ready.last_used.elapsed() >= self.recycle_quiet;
+        if self.reload_pending || self.pending_unload || !self.unload_reqs.is_empty() {
             return;
         }
         let idle = self.queues[Lane::Interactive.index()].is_empty()
@@ -821,7 +872,8 @@ impl Core {
                 .all(|s| matches!(s, Slot::Idle | Slot::Retired));
         let hard = self.chunks_since_recycle >= n.saturating_mul(2);
         let drained = hard && self.running_count() == 0;
-        if !idle && !drained {
+        // Past the hard limit the quiet time no longer applies.
+        if !(idle && (quiet || hard)) && !drained {
             self.draining = hard;
             return;
         }
@@ -1317,14 +1369,26 @@ impl Core {
                 }
                 let msg = e.to_string();
                 self.record_error(msg.clone());
+                let for_waiter = || match &e {
+                    EngineError::NoGpuMemory {
+                        model,
+                        need_mib,
+                        free_mib,
+                    } => EngineError::NoGpuMemory {
+                        model: model.clone(),
+                        need_mib: *need_mib,
+                        free_mib: *free_mib,
+                    },
+                    _ => EngineError::Load(
+                        msg.trim_start_matches("could not load model: ").to_string(),
+                    ),
+                };
                 for q in &mut self.queues {
                     let (failed, keep): (Vec<_>, Vec<_>) =
                         q.drain(..).partition(|i| i.model.id == model.id);
                     q.extend(keep);
                     for item in failed {
-                        let _ = item.reply.send(Err(EngineError::Load(
-                            msg.trim_start_matches("could not load model: ").to_string(),
-                        )));
+                        let _ = item.reply.send(Err(for_waiter()));
                     }
                 }
             }
@@ -1639,6 +1703,15 @@ impl<B: Backend> Scheduler<B> {
         rx.recv().map_err(|_| Self::unavailable())?
     }
 
+    /// Has the dispatcher look again, so it sees what another user of the GPU device did.
+    pub(crate) fn nudge(&self) {
+        let _ = self.tx.send(Event::Wake);
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::SeqCst)
+    }
+
     pub fn record_request(&self, model_id: &'static str, run_secs: f64, audio_secs: f64) {
         self.shared
             .core()
@@ -1648,6 +1721,12 @@ impl<B: Backend> Scheduler<B> {
     /// Recreates the GPU device after `after` decoded chunks; 0 = never.
     pub fn configure_recycle(&self, after: u64) {
         self.shared.core().set_recycle(after);
+        let _ = self.tx.send(Event::Wake);
+    }
+
+    /// The idle recycle waits for the active model to be unused this long.
+    pub fn configure_recycle_quiet(&self, quiet: Duration) {
+        self.shared.core().set_recycle_quiet(quiet);
         let _ = self.tx.send(Event::Wake);
     }
 
@@ -1665,7 +1744,7 @@ impl<B: Backend> Scheduler<B> {
     }
 
     #[cfg(test)]
-    fn stop_dispatcher(&self) {
+    pub(crate) fn stop_dispatcher(&self) {
         let _ = self.tx.send(Event::Shutdown);
         let handle = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(h) = handle {
@@ -1736,6 +1815,10 @@ fn handle_event<B: Backend>(shared: &Arc<Shared<B>>, tx: &Sender<Event>, ev: Eve
                 }
             }
         }
+        core.note_shared_device(
+            shared.backend.recycle_blocked(),
+            shared.backend.take_foreign_chunks(),
+        );
         core.dispatch()
     };
     for action in actions {
@@ -1841,6 +1924,7 @@ fn execute<B: Backend>(shared: &Arc<Shared<B>>, tx: &Sender<Event>, action: Acti
                             && let (Some(b), Some(a)) =
                                 (released_before, backend.devices_released())
                             && a <= b
+                            && !backend.recycle_blocked()
                         {
                             leaks.fetch_add(1, Ordering::SeqCst);
                             tracing::warn!("device recycle released nothing");
@@ -1851,7 +1935,16 @@ fn execute<B: Backend>(shared: &Arc<Shared<B>>, tx: &Sender<Event>, action: Acti
                         if gpu_retry {
                             backend.try_gpu_again();
                         }
-                        backend.load(&model2, states)
+                        let loaded = backend.load(&model2, states);
+                        if let Ok(report) = &loaded
+                            && let Err(p) = catch_unwind(AssertUnwindSafe(|| {
+                                backend.warm_up(&model2, report.states)
+                            }))
+                        {
+                            let what = panic_text(p.as_ref());
+                            tracing::warn!(model = model2.id, panic = %what, "warm-up panicked");
+                        }
+                        loaded
                     }))
                     .unwrap_or_else(|_| Err(EngineError::Load("loader panicked".into())));
                     let _ = tx2.send(Event::Loaded {
@@ -3434,5 +3527,275 @@ mod tests {
         let s = core.status(DeviceStatus::default());
         assert!(s.degraded);
         assert!(s.last_error.unwrap().message.contains("fell back"));
+    }
+
+    fn recycle_load(actions: &[Action]) -> bool {
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Load { recycle: true, .. }))
+    }
+
+    #[test]
+    fn a_held_recycle_waits_for_both_limits_and_runs_once_free() {
+        let mut core = ready_core(1, 16);
+        core.set_recycle(3);
+        core.note_shared_device(true, 4);
+        assert!(core.dispatch().is_empty(), "soft limit: held");
+        assert_eq!(core.next_deadline(Instant::now()), Some(RECYCLE_POLL));
+        core.note_shared_device(true, 20);
+        assert!(core.dispatch().is_empty(), "hard limit: held");
+        assert!(!core.draining);
+        let rx = put(&mut core, "a", Lane::Interactive, 0);
+        assert_eq!(started(&core.dispatch()), vec![0], "no drain while held");
+        core.on_finished(0, Ok(ChunkOut::default()), 0.0);
+        assert!(rx.try_recv().unwrap().is_ok());
+        let s = core.status(DeviceStatus::default());
+        assert_eq!(s.models[0].chunks_since_recycle, Some(25));
+        core.note_shared_device(false, 0);
+        assert!(recycle_load(&core.dispatch()));
+    }
+
+    #[test]
+    fn the_idle_recycle_waits_for_the_quiet_time_and_wakes_for_it() {
+        let mut core = ready_core(1, 16);
+        core.set_recycle(2);
+        core.set_recycle_quiet(Duration::from_millis(300));
+        core.note_shared_device(false, 2);
+        assert!(core.dispatch().is_empty(), "used a moment ago");
+        let wait = core.next_deadline(Instant::now()).expect("a wake-up");
+        assert!(
+            wait > Duration::ZERO && wait <= Duration::from_millis(300),
+            "{wait:?}"
+        );
+        std::thread::sleep(Duration::from_millis(320));
+        assert!(recycle_load(&core.dispatch()));
+    }
+
+    #[test]
+    fn a_long_quiet_time_polls_every_five_seconds_and_the_hard_limit_ignores_it() {
+        let mut core = ready_core(1, 16);
+        core.set_recycle(2);
+        core.set_recycle_quiet(Duration::from_secs(60));
+        core.note_shared_device(false, 3);
+        assert!(core.dispatch().is_empty());
+        assert_eq!(
+            core.next_deadline(Instant::now()),
+            Some(Duration::from_secs(5))
+        );
+        core.note_shared_device(false, 1);
+        assert!(recycle_load(&core.dispatch()), "twice the count");
+    }
+
+    #[test]
+    fn a_degraded_core_takes_no_foreign_chunks() {
+        let mut core = ready_core(1, 16);
+        core.set_recycle(2);
+        core.mark_degraded();
+        core.note_shared_device(false, 50);
+        assert!(core.dispatch().is_empty());
+        let s = core.status(DeviceStatus::default());
+        assert_eq!(s.models[0].chunks_since_recycle, Some(0));
+    }
+
+    #[test]
+    fn a_load_refused_for_gpu_memory_reaches_every_waiter_as_that_error() {
+        let mut core = Core::new(SchedulerConfig {
+            states: 1,
+            max_interactive_waiting: 16,
+        });
+        let a = put_for(&mut core, "a", "m");
+        let b = put_for(&mut core, "b", "m");
+        assert!(load_action(&core.dispatch()).is_some());
+        core.on_loaded(
+            model("m"),
+            Err(EngineError::NoGpuMemory {
+                model: "m".into(),
+                need_mib: 4000,
+                free_mib: 100,
+            }),
+        );
+        for rx in [a, b] {
+            match rx.try_recv() {
+                Ok(Err(EngineError::NoGpuMemory {
+                    model,
+                    need_mib: 4000,
+                    free_mib: 100,
+                })) => assert_eq!(model, "m"),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(!core.status(DeviceStatus::default()).degraded);
+    }
+
+    /// Records what the loader and the state threads ask for.
+    #[derive(Default)]
+    struct Warmable {
+        events: Mutex<Vec<&'static str>>,
+        /// `warm_up` waits for one message when set.
+        gate: Mutex<Option<Receiver<()>>>,
+        panics: AtomicBool,
+        fault_next_run: AtomicBool,
+        held: AtomicBool,
+        foreign: AtomicU64,
+    }
+
+    impl Warmable {
+        fn push(&self, e: &'static str) {
+            self.events.lock().unwrap().push(e);
+        }
+
+        fn count(&self, e: &str) -> usize {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|x| **x == e)
+                .count()
+        }
+    }
+
+    impl Backend for Warmable {
+        fn load(&self, _m: &ModelRef, states: usize) -> Result<LoadReport, EngineError> {
+            self.push("load");
+            Ok(report(states))
+        }
+        fn unload(&self) {}
+        fn try_gpu_again(&self) {
+            self.push("gpu again");
+        }
+        fn warm_up(&self, m: &ModelRef, states: usize) {
+            assert_eq!((m.id, states), ("m", 2));
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(g) = gate {
+                g.recv_timeout(WAIT).unwrap();
+            }
+            self.push("warm");
+            if self.panics.load(Ordering::SeqCst) {
+                panic!("warm-up exploded");
+            }
+        }
+        fn recycle_blocked(&self) -> bool {
+            self.held.load(Ordering::SeqCst)
+        }
+        fn take_foreign_chunks(&self) -> u64 {
+            self.foreign.swap(0, Ordering::SeqCst)
+        }
+        fn run(
+            &self,
+            _state: usize,
+            _task: &ChunkTask,
+            _abort: &AtomicBool,
+        ) -> Result<ChunkOut, ChunkFailure> {
+            self.push("run");
+            if self.fault_next_run.swap(false, Ordering::SeqCst) {
+                return Err(ChunkFailure::DeviceFault("-100".into()));
+            }
+            Ok(ChunkOut::default())
+        }
+    }
+
+    fn warmable(backend: Warmable) -> Scheduler<Warmable> {
+        Scheduler::new(
+            backend,
+            SchedulerConfig {
+                states: 2,
+                max_interactive_waiting: 8,
+            },
+        )
+    }
+
+    fn until(mut done: impl FnMut() -> bool, limit: Duration) {
+        let end = Instant::now() + limit;
+        while !done() {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_model_is_warmed_up_before_it_is_reported_ready() {
+        let (release, gate) = mpsc::channel();
+        let sched = warmable(Warmable {
+            gate: Mutex::new(Some(gate)),
+            ..Warmable::default()
+        });
+        std::thread::scope(|s| {
+            let preload = s.spawn(|| sched.preload(model("m")));
+            until(|| sched.backend().count("load") == 1, WAIT);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!preload.is_finished());
+            assert!(sched.status(DeviceStatus::default()).models.is_empty());
+            release.send(()).unwrap();
+            preload.join().unwrap().unwrap();
+        });
+        assert_eq!(*sched.backend().events.lock().unwrap(), ["load", "warm"]);
+    }
+
+    #[test]
+    fn warm_up_follows_a_recycle_and_a_gpu_retry() {
+        let sched = warmable(Warmable::default());
+        sched.preload(model("m")).unwrap();
+        sched.configure_recycle(1);
+        sched.run_chunk(chunk_ms("a", Lane::Batch, 1)).unwrap();
+        until(|| sched.backend().count("warm") == 2, WAIT);
+        sched.configure_recycle(0);
+        sched.configure_gpu_retry(Some(Duration::from_millis(100)));
+        sched.backend().fault_next_run.store(true, Ordering::SeqCst);
+        sched.run_chunk(chunk_ms("b", Lane::Batch, 1)).unwrap();
+        until(|| sched.backend().count("warm") == 4, WAIT);
+        let events = sched.backend().events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            [
+                "load",
+                "warm",
+                "run",
+                "load",
+                "warm",
+                "run",
+                "load",
+                "warm",
+                "run",
+                "gpu again",
+                "load",
+                "warm"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_panic_in_warm_up_does_not_fail_the_load() {
+        let sched = warmable(Warmable {
+            panics: AtomicBool::new(true),
+            ..Warmable::default()
+        });
+        sched.preload(model("m")).unwrap();
+        sched
+            .run_chunk(chunk_ms("a", Lane::Interactive, 1))
+            .unwrap();
+        let s = sched.status(DeviceStatus::default());
+        assert_eq!(s.models[0].id, "m");
+        assert!(s.last_error.is_none() && !s.degraded);
+    }
+
+    #[test]
+    fn a_freed_device_is_recycled_without_another_request() {
+        let sched = warmable(Warmable::default());
+        sched.preload(model("m")).unwrap();
+        sched.configure_recycle(5);
+        sched.backend().held.store(true, Ordering::SeqCst);
+        sched.backend().foreign.store(10, Ordering::SeqCst);
+        sched.nudge();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(sched.backend().count("load"), 1, "held");
+        let s = sched.status(DeviceStatus::default());
+        assert_eq!(s.models[0].chunks_since_recycle, Some(10));
+        sched.backend().held.store(false, Ordering::SeqCst);
+        until(
+            || sched.backend().count("warm") == 2,
+            Duration::from_secs(8),
+        );
+        let s = sched.status(DeviceStatus::default());
+        assert_eq!(s.models[0].recycles, Some(1));
     }
 }

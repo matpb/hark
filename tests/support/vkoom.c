@@ -1,6 +1,5 @@
-/* LD_PRELOAD shim: denies device-local vkAllocateMemory (VK_ERROR_OUT_OF_DEVICE_MEMORY) while the
- * file named by VKOOM_DENY_FILE exists, so a test can fail GPU allocations at load or mid-run.
- * Adapted from MidMeeting's tests/support/vkoom.c. */
+/* LD_PRELOAD shim failing device-local vkAllocateMemory while VKOOM_DENY_FILE exists, optionally only
+ * from VKOOM_DENY_MIN_BYTES up. Adapted from MidMeeting's tests/support/vkoom.c. */
 #define _GNU_SOURCE
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
@@ -29,6 +28,11 @@ static PFN_vkGetPhysicalDeviceMemoryProperties real_get_mem_props = NULL;
 static int armed(void) {
     const char *f = getenv("VKOOM_DENY_FILE");
     return f != NULL && *f != '\0' && access(f, F_OK) == 0;
+}
+
+static int big_enough(VkDeviceSize size) {
+    const char *min = getenv("VKOOM_DENY_MIN_BYTES");
+    return min == NULL || size >= strtoull(min, NULL, 10);
 }
 
 static void resolve(void) {
@@ -87,7 +91,7 @@ VkResult vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info, con
         }
     }
     pthread_mutex_unlock(&g_mutex);
-    if (device_local && armed()) {
+    if (device_local && big_enough(info->allocationSize) && armed()) {
         fprintf(stderr, "vkoom: denying device-local allocation of %llu bytes -> VK_ERROR_OUT_OF_DEVICE_MEMORY\n",
                 (unsigned long long)info->allocationSize);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;

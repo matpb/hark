@@ -72,6 +72,13 @@ fn assert_fell_back_to_cpu(d: &Daemon) {
     assert!(err.contains("CPU"), "last_error: {status}");
 }
 
+/// Loads `base` without warming it up (it is not the default), so its first decode still allocates.
+#[cfg(target_os = "linux")]
+fn load_base(d: &Daemon) {
+    let r = finish(agent().post(&d.url("/hark/v1/models/base/load")).call());
+    assert_eq!(r.status, 200, "{}\n{}", r.body, d.log());
+}
+
 /// Statement 6(a): the allocation of the model buffer fails at load; the request still succeeds.
 #[cfg(target_os = "linux")]
 #[test]
@@ -144,9 +151,10 @@ fn gpu_oom_during_full_falls_back_to_cpu_for_that_chunk_and_the_request_succeeds
     let deny = scratch("oom-run-flag").join("deny");
     let d = start_with_models(
         "oom-run",
-        "[engine]\ndefault_model = \"base\"\nstates = 1\npreload = true\n",
+        "[engine]\ndefault_model = \"small\"\nstates = 1\npreload = false\n",
         &shim_env(&deny),
     );
+    load_base(&d);
     let status = d.get("/hark/v1/status").json();
     assert_eq!(status["degraded"], false, "{status}");
     assert_ne!(
@@ -201,9 +209,10 @@ fn the_cpu_fallback_is_undone_once_the_gpu_works_again() {
     let deny = scratch("gpu-retry-flag").join("deny");
     let d = start_with_models(
         "gpu-retry",
-        "[engine]\ndefault_model = \"base\"\nstates = 1\npreload = true\ngpu_retry_secs = 2\n",
+        "[engine]\ndefault_model = \"small\"\nstates = 1\npreload = false\ngpu_retry_secs = 2\n",
         &shim_env(&deny),
     );
+    load_base(&d);
     assert_eq!(d.get("/hark/v1/status").json()["degraded"], false);
     std::fs::write(&deny, b"").unwrap();
     let r = d.transcribe(&jfk(), "base");
@@ -241,6 +250,166 @@ fn the_cpu_fallback_is_undone_once_the_gpu_works_again() {
         "{}",
         again.body
     );
+}
+
+/// A guest with no room beside the pinned default is a 503 to retry, never a CPU fallback.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_guest_with_no_gpu_room_is_refused_and_the_default_keeps_the_gpu() {
+    if !model_tests_enabled() {
+        return;
+    }
+    if !have_discrete_gpu() {
+        eprintln!("skipped: no Vulkan GPU");
+        return;
+    }
+    let deny = scratch("guest-room-flag").join("deny");
+    let d = start_with_models(
+        "guest-room",
+        "[engine]\ndefault_model = \"base\"\nstates = 1\npreload = true\npin_default_model = true\n",
+        &shim_env(&deny),
+    );
+    // The need in MiB from a refusal of `small`; the daemon stays healthy around it.
+    let refused = |r: Reply| -> u64 {
+        assert_eq!(r.status, 503, "{}\n{}", r.body, d.log());
+        let error = r.json()["error"].clone();
+        assert_eq!(error["code"], "insufficient_gpu_memory", "{error}");
+        assert_eq!(error["type"], "server_error", "{error}");
+        let message = error["message"].as_str().unwrap();
+        let rest = message
+            .strip_prefix(
+                "not enough free GPU memory to load small beside the default model: needs about ",
+            )
+            .unwrap_or_else(|| panic!("{message}"));
+        assert_eq!(d.get("/health").json()["status"], "ok");
+        let status = d.get("/hark/v1/status").json();
+        assert_eq!(status["degraded"], false, "{status}");
+        assert_ne!(status["device"]["name"], "cpu", "{status}");
+        rest.split(' ').next().unwrap().parse().unwrap()
+    };
+
+    // The build itself runs out of device memory.
+    std::fs::write(&deny, b"").unwrap();
+    refused(d.transcribe(&jfk(), "small"));
+    assert!(d.log().contains("vkoom: denying device-local allocation"));
+    std::fs::remove_file(&deny).unwrap();
+
+    // Refused before loading: a sparse 1 TiB file in models.dir shadows the real weights.
+    let huge = d.dir.join("models").join("ggml-small.bin");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(1 << 40)
+        .unwrap();
+    let beside = refused(d.transcribe(&jfk(), "small"));
+    assert_eq!(beside, (1 << 20) + 600 + 512);
+    let load = finish(agent().post(&d.url("/hark/v1/models/small/load")).call());
+    assert_eq!(refused(load), beside);
+    let status = d.get("/hark/v1/status").json();
+    assert_eq!(status["models"].as_array().unwrap().len(), 1, "{status}");
+    assert_eq!(status["models"][0]["id"], "base", "{status}");
+    assert_eq!(status["models"][0]["active"], true, "{status}");
+
+    // With the default unloaded, room is kept for it too.
+    let gone = finish(agent().post(&d.url("/hark/v1/models/base/unload")).call());
+    assert_eq!(gone.json()["unloaded"], true, "{}", gone.body);
+    let alone = refused(d.transcribe(&jfk(), "small"));
+    assert!(alone > beside, "{alone} <= {beside}");
+
+    std::fs::remove_file(&huge).unwrap();
+    for id in ["base", "small"] {
+        let r = d.transcribe(&jfk(), id);
+        assert_eq!(r.status, 200, "{id}: {}\n{}", r.body, d.log());
+    }
+    assert!(!d.log().contains("GPU load failed; retrying on the CPU"));
+}
+
+/// A guest that loses its state mid-decode (whisper `-7`) leaves and gives its GPU memory back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_guest_out_of_memory_mid_decode_leaves_and_frees_its_gpu_memory() {
+    if !model_tests_enabled() {
+        return;
+    }
+    let Some(gpu) = hark::engine::enumerate_gpus()
+        .into_iter()
+        .find(|g| g.discrete)
+    else {
+        eprintln!("skipped: no Vulkan GPU");
+        return;
+    };
+    let free = || hark::engine::device_free_mib(gpu.index).expect("device memory");
+    let deny = scratch("guest-kv-flag").join("deny");
+    // Only the KV cache that the first beam-search decode recreates is this large; smaller ones pass.
+    let mut env = shim_env(&deny);
+    env.push(("VKOOM_DENY_MIN_BYTES", (64 << 20).to_string()));
+    let d = start_with_models(
+        "guest-kv",
+        "[engine]\ndefault_model = \"base\"\nstates = 1\npreload = true\npin_default_model = true\n",
+        &env,
+    );
+    assert_eq!(d.transcribe(&jfk(), "base").status, 200, "{}", d.log());
+    let before = free();
+    let load = finish(agent().post(&d.url("/hark/v1/models/small/load")).call());
+    assert_eq!(load.status, 200, "{}\n{}", load.body, d.log());
+    let loaded = free();
+    assert!(
+        loaded + 200 < before,
+        "small must take more than the tolerance: {before} MiB free, then {loaded}"
+    );
+
+    // A temperature above 0 decodes with five decoders, so whisper recreates the KV cache.
+    let (ctype, body) = multipart(
+        &[
+            ("model", "small"),
+            ("language", "en"),
+            ("temperature", "0.2"),
+        ],
+        &jfk(),
+    );
+    std::fs::write(&deny, b"").unwrap();
+    let r = finish(
+        agent()
+            .post(&d.url("/v1/audio/transcriptions"))
+            .set("Content-Type", &ctype)
+            .send_bytes(&body),
+    );
+    std::fs::remove_file(&deny).unwrap();
+    assert_eq!(r.status, 500, "{}\n{}", r.body, d.log());
+    assert_eq!(
+        r.json()["error"]["message"],
+        "transcription failed: not enough memory for this model, try a smaller one",
+        "{}",
+        r.body
+    );
+    let log = d.log();
+    assert!(
+        log.contains("whisper_kv_cache_init: failed to allocate memory for the kv cache"),
+        "{log}"
+    );
+
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let status = d.get("/hark/v1/status").json();
+        let models = status["models"].as_array().unwrap();
+        let now = free();
+        if models.len() == 1 && now + 200 >= before {
+            assert_eq!(models[0]["id"], "base", "{status}");
+            assert_eq!(status["degraded"], false, "{status}");
+            let err = status["last_error"]["message"].as_str().unwrap_or("");
+            assert!(err.contains("KV cache allocation failed (-7)"), "{status}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "the guest kept its memory: {before} MiB free before, {now} now: {status}\n{}",
+            d.log()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    for id in ["small", "base"] {
+        let r = d.transcribe(&jfk(), id);
+        assert_eq!(r.status, 200, "{id}: {}\n{}", r.body, d.log());
+    }
 }
 
 /// Statement 6(c): garbage audio is a 400 envelope and the same server then transcribes real audio.

@@ -203,10 +203,11 @@ The config file lives at the path in the table above (`~/.config/hark/config.tom
 |---|---|---|
 | `device` | `"auto"` | `auto`, `cpu` or `gpu:N`. `auto` prefers a discrete GPU over an integrated one and uses CPU when no GPU is visible. |
 | `default_model` | `"large-v3-turbo"` | Model for `whisper-1` and for requests that name no other. |
-| `preload` | `true` | Load the default model at start. The port is bound first and the model loads next, then the service sends `READY=1` to systemd (Linux); connections made meanwhile wait. A failed preload still reports ready (the model loads on the first request and the error shows as `last_error` in `hark status`). |
+| `preload` | `true` | Load the default model at start. The port is bound first and the model loads next, then the service sends `READY=1` to systemd (Linux); connections made meanwhile wait. A failed preload still reports ready (the model loads on the first request and the error shows as `last_error` in `hark status`). Every fresh GPU load of the default model, this one included, also decodes a 3 s clip before the model counts as ready, so the first request is as fast as the later ones. |
 | `states` | `2` | Concurrent decodes per loaded model (1 to 8). Each state costs VRAM; `hark status` reports the measured amount. |
-| `max_loaded_models` | `1` | Models kept resident (1 to 8). Loading another evicts the least recently used one once idle. |
-| `idle_unload_secs` | `900` | Free the model after this long without a request. `0` never unloads. The next request pays the load time. |
+| `max_loaded_models` | `1` | Models kept resident (1 to 8). Loading another evicts the least recently used one once idle. With `pin_default_model` the count includes the default, and at least one other model always fits beside it. |
+| `idle_unload_secs` | `900` | Free the model after this long without a request. `0` never unloads. The next request pays the load time. With `pin_default_model` this applies to the other models only. |
+| `pin_default_model` | `false` | Never unload the default model for idleness, and never evict it for a request for another model. Other models load beside it, run at the same time and leave after their own idle time; on a GPU they get fewer than `states` decode states when free memory allows no more. One that does not fit in the free GPU memory gets 503 `insufficient_gpu_memory` with `Retry-After`. The periodic device recycle waits while another model is loaded, and until the default has been unused for 60 s; past twice `recycle_after_chunks` the 60 s no longer applies. An admin unload or delete of the default still works. |
 | `cpu_threads` | `8` | Threads for CPU decoding and the CPU fallback. |
 | `gpu_retry_secs` | `600` | After a CPU fallback, an idle hark reloads the active model on the original GPU this often. Success clears `degraded`; failure stays on CPU. `0` never retries. |
 | `recycle_after_chunks` | `500` | After this many decoded chunks, hark reloads the model on a fresh GPU device at the next idle moment (past twice the count it stops starting new chunks until the running ones finish). This keeps the GPU driver's memory flat over days of use. `hark status` shows the recycle count. `0` never recycles. |
@@ -401,7 +402,7 @@ Every error on the session routes is a 400 with `param: "x_diarize_session"` (or
 
 ### Errors
 
-Errors use OpenAI's envelope: `{"error": {"message", "type", "param", "code"}}`. Statuses: 400 bad field or undecodable audio, 401 missing or wrong key, 403 `Origin` header, unknown `Host` header or job path outside the roots, 404 unknown model or job, 409 model being deleted, 413 too large, 429 interactive queue full, too many uploads at once or too many queued jobs, 503 no model could load, 504 model download too slow, 507 jobs disk too full.
+Errors use OpenAI's envelope: `{"error": {"message", "type", "param", "code"}}`. Statuses: 400 bad field or undecodable audio, 401 missing or wrong key, 403 `Origin` header, unknown `Host` header or job path outside the roots, 404 unknown model or job, 409 model being deleted, 413 too large, 429 interactive queue full, too many uploads at once or too many queued jobs, 503 no model could load, or (code `insufficient_gpu_memory`) no free GPU memory for a model beside the pinned default, 504 model download too slow, 507 jobs disk too full.
 
 ## CLI reference
 
@@ -541,7 +542,7 @@ The path above is the Fedora one; on Debian and Ubuntu use `/usr/lib/x86_64-linu
 
 **Port already in use.** `hark doctor` reports what answers on `server.listen`; change the port or stop the other program.
 
-**First request after a quiet period is slow.** The model was unloaded by `engine.idle_unload_secs`; raise it or set `0`.
+**First request after a quiet period is slow.** The model was unloaded by `engine.idle_unload_secs`, or swapped out for another model. Set `engine.pin_default_model = true` to keep the default loaded; without it, raise `idle_unload_secs` or set `0`.
 
 ## Tests
 
@@ -549,7 +550,7 @@ The path above is the Fedora one; on Debian and Ubuntu use `/usr/lib/x86_64-linu
 scripts/test.sh
 ```
 
-runs the format check, clippy with `-D warnings` (with and without Vulkan), the unit tests, the model-backed and failure tests, the OpenAI SDK compatibility test, the accuracy comparison with `whisper-cli`, the VRAM check, the install script check (stub systemctl, a fake HOME) and the job restart check. It starts its own servers on high ports with their own jobs directory and does not touch an installed service's jobs. If the installed service answers with hark's `/health`, it unloads that service's model for the run (30 s limit, a warning if that fails) and loads it back at the end.
+runs the format check, clippy with `-D warnings` (with and without Vulkan), the unit tests, the model-backed and failure tests, the OpenAI SDK compatibility test, the accuracy comparison with `whisper-cli`, the VRAM check, the install script check (stub systemctl, a fake HOME) and the job restart check. It starts its own servers on high ports with their own jobs directory and does not touch an installed service's jobs. The installed service is left alone; with `HARK_TEST_FREE_LIVE=1` the run unloads its model to free GPU memory (30 s limit, a warning if that fails) and loads it back at the end.
 
 What the suite needs (Linux; see `CONTRIBUTING.md`):
 
