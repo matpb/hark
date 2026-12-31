@@ -25,7 +25,7 @@ Your audio never leaves your machine. The only outbound connection hark makes is
 | Speaker labels | yes | yes | yes |
 | Cohere Transcribe 2 | yes, with a GPU | no | no |
 
-The default model, whisper large-v3-turbo, takes 1.6 GB on disk. It uses about 2.8 GB of GPU memory with the default two decode states, or 2.2 GB with one. Smaller models start at 32 MB: `hark models list` shows them all, and [docs/configuration.md](docs/configuration.md#a-profile-for-an-8-gb-card) has settings for a smaller card.
+The default model, whisper large-v3-turbo, takes 1.6 GB on disk. Loaded, it uses about 2.8 GB of GPU memory with the default two decode states, or 2.2 GB with one. Two long transcriptions at once raise the 2.8 GB to about 3.1 GB. Smaller models start at 32 MB: `hark models list` shows them all, and [docs/configuration.md](docs/configuration.md#a-profile-for-an-8-gb-card) has settings for a smaller card.
 
 `ffmpeg` decodes everything except 16 kHz WAV files, so install it first (`apt install ffmpeg`, `dnf install ffmpeg`, `brew install ffmpeg` or `winget install Gyan.FFmpeg`).
 
