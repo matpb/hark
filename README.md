@@ -347,12 +347,24 @@ All need the bearer key when one is set.
 | Route | Does |
 |---|---|
 | `GET /health` | `{"status": "ok" or "degraded", "version"}`; no key needed. |
-| `GET /hark/v1/status` | Device, loaded models, the default model `whisper-1` resolves to, VRAM per state, queue depth per lane, running work, last error, realtime factor. |
+| `GET /hark/v1/status` | Device, loaded models, the default model `whisper-1` resolves to, VRAM per state, queue depth per lane, running work, last error, realtime factor, `default_model_state` and `cohere` (below). |
 | `GET /hark/v1/models` | Catalog with installed and loaded flags. |
 | `POST /hark/v1/models/pull` | `{"id": "large-v3-turbo"}`; downloads to `models.dir` and verifies the pinned SHA-256. |
 | `POST /hark/v1/models/{id}/load` | Load now. |
 | `POST /hark/v1/models/{id}/unload` | Unload once idle. |
 | `DELETE /hark/v1/models/{id}` | Delete from `models.dir` (never from `extra_dirs`). |
+
+Two objects in the status say how the default model and Cohere are doing:
+
+```json
+"default_model_state": {"state": "waiting_for_gpu_memory", "reason": "insufficient_gpu_memory",
+                        "message": "not enough free GPU memory to load ...", "need_mib": 3112, "free_mib": 900},
+"cohere": {"failures": {"unsupported_language": 0, "insufficient_gpu_memory": 1, "model_unavailable": 0,
+                        "model_crashed": 0, "transcription_failed": 0},
+           "last_failure": {"reason": "insufficient_gpu_memory", "message": "...", "time": "<RFC 3339>"}}
+```
+
+`state` is `ready`, `loading`, `not_loaded` (never loaded, or unloaded), `failed`, or for a Cohere default `waiting_for_gpu_memory`. `reason` is `insufficient_gpu_memory`, `model_unavailable`, `model_crashed` or null, `message` says more, and `need_mib` and `free_mib` are set after a refusal for GPU memory. A Cohere default that is not `ready` is not shown as `active` in `models`. `cohere` counts the requests and jobs Cohere failed since start, one each; busy and cancelled ones do not count, nor does a 404 for a missing model file, and `last_failure` is null until there is one. `hark doctor` shows the state of a running hark in its `default model state` row.
 
 ### Speaker diarization (optional, live sessions, file passes and voiceprints)
 
@@ -402,7 +414,7 @@ Every error on the session routes is a 400 with `param: "x_diarize_session"` (or
 
 ### Errors
 
-Errors use OpenAI's envelope: `{"error": {"message", "type", "param", "code"}}`. Statuses: 400 bad field or undecodable audio, 401 missing or wrong key, 403 `Origin` header, unknown `Host` header or job path outside the roots, 404 unknown model or job, 409 model being deleted, 413 too large, 429 interactive queue full, too many uploads at once or too many queued jobs, 503 no model could load, or (code `insufficient_gpu_memory`) no free GPU memory for a model beside the pinned default, 504 model download too slow, 507 jobs disk too full.
+Errors use OpenAI's envelope: `{"error": {"message", "type", "param", "code"}}`. Statuses: 400 bad field or undecodable audio, 401 missing or wrong key, 403 `Origin` header, unknown `Host` header or job path outside the roots, 404 unknown model or job, 409 model being deleted, 413 too large, 429 interactive queue full, too many uploads at once or too many queued jobs, 500 the transcription failed (code `model_crashed` when the Cohere helper crashed or hung twice), 503 no model could load, or (code `insufficient_gpu_memory`) no free GPU memory for a model beside the pinned default, 504 model download too slow, 507 jobs disk too full.
 
 ## CLI reference
 
@@ -450,22 +462,27 @@ python3 scripts/cohere.py --hark target/release/hark --helper ~/.local/lib/asr-h
 
 What differs from whisper:
 
-- Languages: `en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `ko`, `vi` and `ar`. Every other language, Chinese and Japanese included, is left to whisper.
+- Languages: `en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `ko`, `vi` and `ar`. Any other language, Chinese and Japanese included, is refused: name a whisper model for it.
 - Vocabulary profiles, `prompt` and `keywords` are ignored. Word corrections still apply.
 - The detected language is not reported: `verbose_json` shows an empty `language` unless the request named one.
 - Segments are sentences built from the word times, at most 30 s each. `tokens` is empty and `avg_logprob` and `no_speech_prob` are 0.
 
-When Cohere cannot answer, a request that reached it through an alias such as `whisper-1` goes to `large-v3-turbo`, which therefore has to be installed; if it is missing or fails too, its error is returned. A request that named `cohere-transcribe-2` never goes to whisper. To move a single client while whisper stays the default, add `cohere = "cohere-transcribe-2"` under `[aliases]` and set that client's model to `cohere`: it keeps the fallback.
+hark never changes engine by itself. A request that resolves to `cohere-transcribe-2`, by that name or through an alias such as `whisper-1`, is answered by Cohere or fails with an error that says why. Whisper answers when it is the configured default or is asked for by name. To move a single client while whisper stays the default, add `cohere = "cohere-transcribe-2"` under `[aliases]` and set that client's model to `cohere`.
 
-| Case | Through an alias | `cohere-transcribe-2` named |
-|---|---|---|
-| A language Cohere lacks | whisper | 400 `unsupported_language` |
-| Less than 3112 MiB of GPU memory free | whisper | 503 `insufficient_gpu_memory` |
-| The helper or the model is missing or cannot load | whisper | 503 `model_unavailable` |
-| A transcription fails (a crash or a hang is retried once first) | whisper | 500 `transcription_failed` |
-| 3 such failures within 10 minutes | whisper directly, for 5 minutes | Cohere is still tried |
+| Cause | Answer |
+|---|---|
+| A language Cohere lacks | 400 `unsupported_language`; a job is refused at submit |
+| Less than 3112 MiB of GPU memory free (more while a pinned whisper default is still to load) | 503 `insufficient_gpu_memory` with `Retry-After`, saying how much is needed and free |
+| The helper is missing or cannot start | 503 `model_unavailable`, saying why |
+| The model file is missing | 404 `model_not_found`, as for any model that is not installed |
+| The helper crashes or hangs, and again on the one retry | 500 `model_crashed` |
+| The helper answers a run with an error | 500 `transcription_failed` |
 
-Cancelled and busy requests never change engine. A job settles its engine when it is submitted (an unsupported language or an open breaker picks whisper there), and a chunk that fails afterwards fails the job. Every transcription response names the model that answered in the `x-hark-model` header, each fallback is a warning in the log, and `GET /hark/v1/status` counts them under `fallbacks`.
+A job whose chunk fails this way ends `failed` with the same text in its `error`. Each failed request or job logs one warning with its reason and is counted in the status (see Admin routes). Every transcription response names the model that answered in the `x-hark-model` header.
+
+When Cohere is the default with `engine.pin_default_model` and `engine.preload` on, and its start was refused for GPU memory (at startup, in a request, or when restarting after a crash), hark looks again every 10 s and loads it once there is room, without waiting for a request. A request arriving meanwhile tries by itself. An unload or a delete through the API ends the wait, and a start that failed for another reason is not retried in the background.
+
+A client that would rather get a whisper transcript than an error can do that itself: after such an error, send the request again with `model=large-v3-turbo`.
 
 ## Vocabulary profiles
 
@@ -548,7 +565,7 @@ Limits and errors, all 400 with `param: "keywords"`:
 "Datagrid" = "DataGrid"
 ```
 
-A whole word equal to a key, ignoring case, is written as its value: "okpi's" becomes "OKAPI's" and "datagrid-view" becomes "DataGrid-view", while "OKPIs" stays. A replaced word is not matched again. Keys and values are single words of at most 64 characters, with at most 200 entries, and two keys may not differ only in case. The list is empty by default, applies whatever `x_vocabulary` says, and is read at start. A job keeps the list it was submitted with.
+A whole word equal to a key, ignoring case, is written as its value: "okpi's" becomes "OKAPI's", while "OKPIs" stays. A word glued into a compound also stays: one next to `@`, `/`, `\` or `_`, or next to `-`, `.` or `:` with a letter or digit on the other side. So "okpi.org", "okpi-laravel", "@okpi", "/opt/okpi/x" and "datagrid-view" are left as they are. A rule may change only the case (`okapi = "OKAPI"`). A replaced word is not matched again. Keys and values are single words of at most 64 characters, with at most 200 entries, and two keys may not differ only in case. The list is empty by default, applies whatever `x_vocabulary` says, and is read at start. A job keeps the list it was submitted with.
 
 ## Security notes
 
@@ -567,7 +584,7 @@ A whole word equal to a key, ignoring case, is written as its value: "okpi's" be
 
 ## Troubleshooting
 
-Start with `hark doctor`. It checks ffmpeg, the Vulkan devices and the one `engine.device` would pick, the config, the default and VAD model files and their SHA-256 pins, the key file's permissions, the listen port, the service unit (systemd, LaunchAgent or Scheduled Task) and, on Linux, whether `jobs.path_roots` sits under a `/tmp` the unit cannot see.
+Start with `hark doctor`. It checks ffmpeg, the Vulkan devices and the one `engine.device` would pick, the config, the default and VAD model files and their SHA-256 pins, the key file's permissions, the listen port, the default model state of a hark that answers on it, the service unit (systemd, LaunchAgent or Scheduled Task) and, on Linux, whether `jobs.path_roots` sits under a `/tmp` the unit cannot see.
 
 ### Logs
 

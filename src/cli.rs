@@ -315,9 +315,8 @@ pub fn transcribe_local(cfg: &Config, a: &TranscribeArgs) -> anyhow::Result<Stri
         .clone()
         .unwrap_or_else(|| cfg.engine.default_model.clone());
     let (entry, path) = registry
-        .resolve_request(&model_id)
+        .resolve_installed(&model_id)
         .map_err(|e| anyhow::anyhow!("{e}; run `hark models pull {model_id}`"))?;
-    let named = a.model.as_deref() == Some(entry.id);
     let vocabulary = VocabularyStore::new(&cfg.vocabulary)
         .resolve(a.vocabulary.as_deref())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -345,7 +344,6 @@ pub fn transcribe_local(cfg: &Config, a: &TranscribeArgs) -> anyhow::Result<Stri
             audio: Arc::new(samples),
             opts: opts.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
-            named,
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(match format {

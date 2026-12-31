@@ -29,7 +29,7 @@ use hark::pipeline::{self, Segment, Span, Word};
 use hark::scheduler::{
     Backend, ChunkFailure, ChunkOut, ChunkTask, Lane, LoadReport, SchedulerConfig,
 };
-use hark::server::{AppState, router};
+use hark::server::{AppState, Shutdown, router, serve_on};
 use hark::vocabulary::VocabularyStore;
 
 const FAKE: &str = concat!(
@@ -574,16 +574,26 @@ fn pieces_are_sent_back_to_back_and_times_come_back_absolute() {
     assert_eq!(out.segments[0].seek_cs, 200);
 }
 
-/// Answers with fixed words and records which model was asked.
+/// Answers with fixed words and records which model was loaded and asked.
+#[derive(Default)]
 struct Whisper {
     says: &'static str,
-    fails: bool,
     model: Mutex<String>,
     heard: Arc<Mutex<Vec<String>>>,
+    loads: Arc<Mutex<Vec<String>>>,
+    /// Loads wait while this is set.
+    hold: Arc<AtomicBool>,
+    /// Loads fail while this is set.
+    broken: Arc<AtomicBool>,
 }
 
 impl Backend for Whisper {
     fn load(&self, model: &ModelRef, states: usize) -> Result<LoadReport, EngineError> {
+        self.loads.lock().unwrap().push(model.id.to_string());
+        until("the load is let go", || !self.hold.load(Ordering::SeqCst));
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(EngineError::Load("cannot read /srv/x.bin".into()));
+        }
         *self.model.lock().unwrap() = model.id.to_string();
         Ok(LoadReport {
             states,
@@ -596,9 +606,6 @@ impl Backend for Whisper {
     fn run(&self, _: usize, _: &ChunkTask, _: &AtomicBool) -> Result<ChunkOut, ChunkFailure> {
         let model = self.model.lock().unwrap().clone();
         self.heard.lock().unwrap().push(model);
-        if self.fails {
-            return Err(ChunkFailure::Failed("whisper broke".into()));
-        }
         let words: Vec<Word> = self
             .says
             .split_whitespace()
@@ -631,12 +638,11 @@ struct Opts {
     env: Vec<(&'static str, &'static str)>,
     free: Arc<AtomicU64>,
     timing: Timing,
-    turbo: bool,
     whisper_says: &'static str,
-    whisper_fails: bool,
     tune: fn(&mut HelperConfig),
     /// The helper's scheduler; whisper's stays `SCHED`.
     helper_sched: SchedulerConfig,
+    self_load: Option<Duration>,
 }
 
 impl Default for Opts {
@@ -646,27 +652,32 @@ impl Default for Opts {
             env: Vec::new(),
             free: plenty(),
             timing: Timing::default(),
-            turbo: true,
             whisper_says: "whisper answer",
-            whisper_fails: false,
             tune: |_| (),
             helper_sched: SCHED,
+            self_load: None,
         }
     }
 }
 
 struct Rig {
+    state: AppState,
     app: Router,
     engine: Arc<WhisperEngine<Whisper>>,
     dir: PathBuf,
     /// The model of every fake whisper run.
     heard: Arc<Mutex<Vec<String>>>,
-    /// Seconds added to the breaker's clock.
-    later: Arc<AtomicU64>,
+    /// The model of every fake whisper load.
+    loads: Arc<Mutex<Vec<String>>>,
+    free: Arc<AtomicU64>,
+    hold: Arc<AtomicBool>,
+    broken: Arc<AtomicBool>,
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        self.engine.begin_shutdown();
+        let _ = self.engine.unload_model(COHERE);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -676,14 +687,33 @@ impl Rig {
         self.heard.lock().unwrap().clone()
     }
 
-    fn fallbacks(&self) -> Value {
-        serde_json::to_value(self.engine.fallbacks()).unwrap()
+    fn untouched(&self) {
+        assert_eq!(self.heard(), Vec::<String>::new(), "whisper ran");
+        assert_eq!(
+            *self.loads.lock().unwrap(),
+            Vec::<String>::new(),
+            "whisper was loaded"
+        );
+    }
+
+    fn failures(&self) -> Value {
+        serde_json::to_value(self.engine.cohere().failures).unwrap()
+    }
+
+    fn state(&self) -> &'static str {
+        self.engine.default_model_state().state
+    }
+
+    /// Whether the status lists Cohere, and as active.
+    fn cohere_active(&self) -> Option<bool> {
+        let models = self.engine.status().models;
+        models.iter().find(|m| m.id == COHERE).map(|m| m.active)
     }
 }
 
-fn counts(language: u64, no_memory: u64, unavailable: u64, failed: u64, breaker: u64) -> Value {
-    json!({"language": language, "no_memory": no_memory, "unavailable": unavailable,
-        "failed": failed, "breaker": breaker, "breaker_open": false})
+fn failures(language: u64, memory: u64, unavailable: u64, crashed: u64, failed: u64) -> Value {
+    json!({"unsupported_language": language, "insufficient_gpu_memory": memory,
+        "model_unavailable": unavailable, "model_crashed": crashed, "transcription_failed": failed})
 }
 
 fn rig(tag: &str, o: Opts) -> Rig {
@@ -691,9 +721,7 @@ fn rig(tag: &str, o: Opts) -> Rig {
     let models = dir.join("models");
     model_ref(&dir);
     std::fs::write(models.join("ggml-base.bin"), b"x").unwrap();
-    if o.turbo {
-        std::fs::write(models.join("ggml-large-v3-turbo.bin"), b"x").unwrap();
-    }
+    std::fs::write(models.join("ggml-large-v3-turbo.bin"), b"x").unwrap();
     std::fs::write(models.join("Nemotron-3-Diarization.q8_0.gguf"), b"x").unwrap();
     let speaker = dir.join("speaker.sh");
     let turns = r#"[{"slot":1,"start":0.0,"end":1.0},{"slot":0,"start":1.0,"end":2.0}]"#;
@@ -709,28 +737,34 @@ fn rig(tag: &str, o: Opts) -> Rig {
     cfg.models.dir = models.display().to_string();
     cfg.models.extra_dirs = Vec::new();
     cfg.engine.default_model = o.default_model.into();
+    cfg.aliases.insert("cohere".into(), COHERE.into());
     cfg.diarization.enabled = true;
     cfg.diarization.helper = speaker.display().to_string();
     cfg.diarization.device = "cpu".into();
     let registry = Arc::new(Registry::from_config(&cfg));
 
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let later = Arc::new(AtomicU64::new(0));
-    let whisper = Whisper {
+    let loads = Arc::new(Mutex::new(Vec::new()));
+    let hold = Arc::new(AtomicBool::new(false));
+    let broken = Arc::new(AtomicBool::new(false));
+    let whisper = || Whisper {
         says: o.whisper_says,
-        fails: o.whisper_fails,
         model: Mutex::default(),
         heard: heard.clone(),
+        loads: loads.clone(),
+        hold: hold.clone(),
+        broken: broken.clone(),
     };
     let mut helper = config(&dir, &o.env, &o.free, o.timing);
+    helper.default_model = Some(o.default_model);
     (o.tune)(&mut helper);
     let helper = HelperBackend::new(helper);
-    let (started, offset) = (Instant::now(), later.clone());
-    let engine = Arc::new(
-        WhisperEngine::with_backend(whisper, SCHED)
-            .with_helper(helper, (*registry).clone(), o.helper_sched)
-            .with_clock(move || started + Duration::from_secs(offset.load(Ordering::SeqCst))),
-    );
+    let mut engine = WhisperEngine::with_backends(whisper(), whisper(), o.default_model, SCHED)
+        .with_helper(helper, o.helper_sched);
+    if let Some(every) = o.self_load {
+        engine = engine.with_self_load(every);
+    }
+    let engine = Arc::new(engine);
     let cfg = Arc::new(cfg);
     let jobs = JobManager::open(cfg.clone(), registry.clone(), engine.clone()).unwrap();
     jobs.start();
@@ -742,11 +776,15 @@ fn rig(tag: &str, o: Opts) -> Rig {
         jobs,
     );
     Rig {
-        app: router(state),
+        app: router(state.clone()),
+        state,
         engine,
         dir,
         heard,
-        later,
+        loads,
+        free: o.free,
+        hold,
+        broken,
     }
 }
 
@@ -779,6 +817,8 @@ fn upload(path: &str, fields: &[(&str, &str)], seconds: f64) -> Request<Body> {
 struct Answer {
     status: StatusCode,
     model: Option<String>,
+    request_id: String,
+    retry_after: Option<String>,
     body: String,
 }
 
@@ -791,14 +831,19 @@ impl Answer {
 async fn send(r: &Rig, request: Request<Body>) -> Answer {
     let response = r.app.clone().oneshot(request).await.unwrap();
     let status = response.status();
-    let model = response
-        .headers()
-        .get("x-hark-model")
-        .map(|v| v.to_str().unwrap().to_string());
+    let header = |name: &str| {
+        let value = response.headers().get(name);
+        value.map(|v| v.to_str().unwrap().to_string())
+    };
+    let model = header("x-hark-model");
+    let request_id = header("x-request-id").unwrap_or_default();
+    let retry_after = header("retry-after");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     Answer {
         status,
         model,
+        request_id,
+        retry_after,
         body: String::from_utf8(bytes.to_vec()).unwrap(),
     }
 }
@@ -825,6 +870,14 @@ fn assert_error(a: &Answer, status: u16, code: &str) {
 
 const ALIAS: (&str, &str) = ("model", "whisper-1");
 const NAMED: (&str, &str) = ("model", COHERE);
+/// An alias the config adds.
+const CUSTOM: (&str, &str) = ("model", "cohere");
+/// Every way of asking for Cohere.
+const EVERY: [(&str, &str); 3] = [ALIAS, CUSTOM, NAMED];
+/// How often the self-load looks in tests.
+const TICK: Duration = Duration::from_millis(20);
+const NO_ROOM: &str = "not enough free GPU memory to load cohere-transcribe-2 (the default model): \
+    needs about 3112 MiB, 100 MiB free; try again later";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_response_format_answers_from_cohere() {
@@ -870,9 +923,9 @@ async fn every_response_format_answers_from_cohere() {
             ])
         );
     }
-    assert_eq!(r.heard(), Vec::<String>::new());
+    r.untouched();
     assert_eq!(pids(&r.dir).len(), 1);
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 0, 0));
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -934,38 +987,45 @@ async fn verbose_json_has_sentence_segments_and_stripped_words() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_is_retried_on_a_new_child() {
-    let env = vec![("FAKE_ASR_PLAN", "crash,ok")];
-    let r = rig(
-        "crash1",
-        Opts {
-            env,
-            ..Opts::default()
-        },
-    );
-    assert_text(&post(&r, &[ALIAS]).await, COHERE, SAID);
-    assert_eq!(pids(&r.dir).len(), 2);
-    let runs = runs(&r.dir);
-    assert!(runs[1]["id"].as_u64() > runs[0]["id"].as_u64(), "{runs:?}");
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 0, 0));
+    for model in EVERY {
+        let env = vec![("FAKE_ASR_PLAN", "crash,ok")];
+        let r = rig(
+            "crash1",
+            Opts {
+                env,
+                ..Opts::default()
+            },
+        );
+        assert_text(&post(&r, &[model]).await, COHERE, SAID);
+        assert_eq!(pids(&r.dir).len(), 2);
+        let runs = runs(&r.dir);
+        assert!(runs[1]["id"].as_u64() > runs[0]["id"].as_u64(), "{runs:?}");
+        assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
+        assert_eq!(r.state(), "ready");
+        r.untouched();
+    }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_second_crash_goes_to_whisper_for_an_alias_and_fails_the_named_model() {
-    let env = vec![("FAKE_ASR_PLAN", "crash")];
-    let r = rig(
-        "crash2",
-        Opts {
-            env,
-            ..Opts::default()
-        },
-    );
-    assert_text(&post(&r, &[ALIAS]).await, TURBO, "whisper answer");
-    assert_eq!(r.heard(), [TURBO]);
-    assert_eq!(runs(&r.dir).len(), 2);
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 1, 0));
-    assert_error(&post(&r, &[NAMED]).await, 500, "transcription_failed");
-    assert_eq!(r.heard(), [TURBO]);
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 1, 0));
+/// Every way of asking fails alike, sync and as a job, and whisper is never touched.
+async fn fails_through_every_name(r: &Rig, status: u16, code: &str, message: &str) {
+    for model in EVERY {
+        let a = post(r, &[model]).await;
+        assert_error(&a, status, code);
+        let want = match code {
+            "model_unavailable" => format!("{message} (request {})", a.request_id),
+            _ => message.to_string(),
+        };
+        assert_eq!(a.json()["error"]["message"], want, "{model:?}");
+        let retry = (code == "insufficient_gpu_memory").then_some("30");
+        assert_eq!(a.retry_after.as_deref(), retry);
+        let id = submit(r, &[model]).await;
+        let job = wait_job(r, &id, "failed").await;
+        assert_eq!(job["error"], message, "{model:?}");
+        assert_eq!(job["model"], COHERE);
+    }
+    r.untouched();
+    let last = r.engine.cohere().last_failure.expect("a last failure");
+    assert_eq!((last.reason, last.message.as_str()), (code, message));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -983,20 +1043,25 @@ async fn a_stale_reply_is_never_returned() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_language_cohere_lacks_goes_to_whisper_or_is_refused() {
+async fn a_language_cohere_lacks_is_refused_through_every_name() {
     let r = rig("language", Opts::default());
-    for language in ["zh", "ja"] {
-        let a = post(&r, &[ALIAS, ("language", language)]).await;
-        assert_text(&a, TURBO, "whisper answer");
-    }
-    assert_eq!(r.fallbacks(), counts(2, 0, 0, 0, 0));
-    // Too short to reach an engine, and refused all the same.
-    for seconds in [2.0, 0.01] {
-        let fields = [NAMED, ("language", "zh")];
-        let a = send(&r, upload("/v1/audio/transcriptions", &fields, seconds)).await;
+    let refused = "cohere-transcribe-2 does not support the language `sv`";
+    for model in EVERY {
+        let fields = [model, ("language", "sv")];
+        // Too short to reach an engine, and refused all the same.
+        for seconds in [2.0, 0.01] {
+            let a = send(&r, upload("/v1/audio/transcriptions", &fields, seconds)).await;
+            assert_error(&a, 400, "unsupported_language");
+            assert_eq!(a.json()["error"]["param"], "language");
+            assert_eq!(a.json()["error"]["message"], refused);
+        }
+        let a = send(&r, upload("/hark/v1/jobs", &fields, 2.0)).await;
         assert_error(&a, 400, "unsupported_language");
         assert_eq!(a.json()["error"]["param"], "language");
+        assert_eq!(a.json()["error"]["message"], refused);
     }
+    r.untouched();
+    assert_eq!(r.failures(), failures(9, 0, 0, 0, 0));
     assert_eq!(
         pids(&r.dir),
         Vec::<u64>::new(),
@@ -1005,142 +1070,217 @@ async fn a_language_cohere_lacks_goes_to_whisper_or_is_refused() {
     let a = post(&r, &[NAMED, ("language", "fr")]).await;
     assert_text(&a, COHERE, SAID);
     assert_eq!(runs(&r.dir)[0]["language"], "fr");
-    // The engine itself refuses a named request too.
+    // The engine itself refuses it too.
     let request = TranscribeRequest {
-        id: "r".into(),
-        lane: Lane::Interactive,
-        model: model_ref(&r.dir),
-        audio: Arc::new(vec![0.0; 32_000]),
         opts: DecodeOptions {
             language: Some("ja".into()),
             ..Default::default()
         },
-        cancel: Arc::default(),
-        named: true,
+        ..request(&r, Arc::default())
     };
     assert!(matches!(
         r.engine.run(&request),
         Err(EngineError::UnsupportedLanguage { model: COHERE, language }) if language == "ja"
     ));
+    assert_eq!(r.failures(), failures(10, 0, 0, 0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn without_gpu_memory_an_alias_gets_whisper_and_the_named_model_a_503() {
-    let free = Arc::new(AtomicU64::new(100));
-    let r = rig(
-        "oom",
-        Opts {
-            free: free.clone(),
-            ..Opts::default()
-        },
-    );
-    assert_text(&post(&r, &[ALIAS]).await, TURBO, "whisper answer");
-    assert_eq!(r.fallbacks(), counts(0, 1, 0, 0, 0));
-    assert_error(&post(&r, &[NAMED]).await, 503, "insufficient_gpu_memory");
+async fn without_gpu_memory_every_name_gets_a_503_with_retry_after() {
+    let opts = Opts {
+        free: Arc::new(AtomicU64::new(100)),
+        ..Opts::default()
+    };
+    let r = rig("oom", opts);
+    fails_through_every_name(&r, 503, "insufficient_gpu_memory", NO_ROOM).await;
+    assert_eq!(r.failures(), failures(0, 6, 0, 0, 0));
     assert_eq!(pids(&r.dir), Vec::<u64>::new());
-    free.store(4000, Ordering::SeqCst);
-    assert_text(&post(&r, &[NAMED]).await, COHERE, SAID);
+    r.free.store(4000, Ordering::SeqCst);
+    assert_text(&post(&r, &[ALIAS]).await, COHERE, SAID);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_helper_that_cannot_load_counts_as_unavailable() {
-    let env = vec![("FAKE_ASR_HELLO", "error")];
-    let r = rig(
-        "unavailable",
-        Opts {
-            env,
-            ..Opts::default()
-        },
+async fn a_helper_that_is_missing_or_cannot_start_says_why_through_every_name() {
+    type Case = (
+        &'static str,
+        &'static str,
+        fn(&mut HelperConfig),
+        &'static str,
     );
-    assert_text(&post(&r, &[ALIAS]).await, TURBO, "whisper answer");
-    assert_eq!(r.fallbacks(), counts(0, 0, 1, 0, 0));
-    assert_error(&post(&r, &[NAMED]).await, 503, "model_unavailable");
-    // A missing model file does the same through the alias; the named id stays a 404.
+    let cases: [Case; 3] = [
+        (
+            "nohelper",
+            "ok",
+            helper_gone,
+            "the asr helper is not installed",
+        ),
+        (
+            "nostart",
+            "error",
+            |_| (),
+            "device_unavailable: no such device",
+        ),
+        (
+            "nodevice",
+            "ok",
+            |c| c.device = None,
+            "the asr helper needs a GPU and hark runs on the CPU",
+        ),
+    ];
+    for (tag, hello, tune, why) in cases {
+        let opts = Opts {
+            env: vec![("FAKE_ASR_HELLO", hello)],
+            tune,
+            ..Opts::default()
+        };
+        let r = rig(tag, opts);
+        let message = format!("{COHERE} could not be loaded: {why}");
+        fails_through_every_name(&r, 503, "model_unavailable", &message).await;
+        assert_eq!(r.failures(), failures(0, 0, 6, 0, 0), "{tag}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_model_file_answers_like_any_model_that_is_not_installed() {
+    let r = rig("nomodel", Opts::default());
     std::fs::remove_file(r.dir.join("models").join(COHERE_FILE)).unwrap();
-    assert_text(&post(&r, &[ALIAS]).await, TURBO, "whisper answer");
-    assert_eq!(post(&r, &[NAMED]).await.status, StatusCode::NOT_FOUND);
+    for (field, name) in [
+        (ALIAS, "whisper-1"),
+        (CUSTOM, "cohere"),
+        (NAMED, COHERE),
+        (("model", "small"), "small"),
+    ] {
+        let want = format!("The model `{name}` is not installed");
+        for path in ["/v1/audio/transcriptions", "/hark/v1/jobs"] {
+            let a = send(&r, upload(path, &[field], 2.0)).await;
+            assert_error(&a, 404, "model_not_found");
+            assert_eq!(a.json()["error"]["message"], want, "{path}");
+        }
+    }
+    r.untouched();
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_whisper_that_cannot_stand_in_gives_its_own_error() {
-    let env = vec![("FAKE_ASR_PLAN", "failed")];
-    let opts = Opts {
-        env: env.clone(),
-        whisper_fails: true,
-        ..Opts::default()
+async fn two_lost_children_are_model_crashed_through_every_name() {
+    let short = Timing {
+        run_base: Duration::from_millis(200),
+        ..Timing::default()
     };
-    let r = rig("both", opts);
-    let a = post(&r, &[ALIAS]).await;
-    assert_error(&a, 500, "transcription_failed");
-    assert!(a.body.contains("whisper broke"), "{}", a.body);
-    let opts = Opts {
-        env,
-        turbo: false,
-        ..Opts::default()
-    };
-    let r = rig("noturbo", opts);
-    assert_error(&post(&r, &[ALIAS]).await, 503, "model_unavailable");
-    assert_eq!(r.heard(), Vec::<String>::new());
+    for (plan, why) in [
+        ("crash", "the asr helper exited during a run"),
+        ("hang", "the asr helper passed the deadline of a run"),
+    ] {
+        let opts = Opts {
+            env: vec![("FAKE_ASR_PLAN", plan)],
+            timing: short,
+            ..Opts::default()
+        };
+        let r = rig(plan, opts);
+        let message = format!("{COHERE} crashed twice on this request: {why}");
+        fails_through_every_name(&r, 500, "model_crashed", &message).await;
+        assert_eq!(runs(&r.dir).len(), 12, "each tried twice");
+        assert_eq!(r.failures(), failures(0, 0, 0, 6, 0), "{plan}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cancelled_and_busy_requests_never_fall_back() {
+async fn an_error_reply_stays_transcription_failed() {
+    let opts = Opts {
+        env: vec![("FAKE_ASR_PLAN", "failed")],
+        ..Opts::default()
+    };
+    let r = rig("failed", opts);
+    let message = "transcription failed: failed: boom";
+    fails_through_every_name(&r, 500, "transcription_failed", message).await;
+    assert_eq!((runs(&r.dir).len(), pids(&r.dir).len()), (6, 1));
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 6));
+    // One lost child and then an error from a live one is not two crashes.
+    let opts = Opts {
+        env: vec![("FAKE_ASR_PLAN", "crash,failed")],
+        ..Opts::default()
+    };
+    let r = rig("crashfailed", opts);
+    assert_error(&post(&r, &[ALIAS]).await, 500, "transcription_failed");
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_start_and_then_one_lost_child_is_not_two_crashes() {
+    let opts = Opts {
+        env: vec![
+            ("FAKE_ASR_HELLO_PLAN", "ok,error,ok"),
+            ("FAKE_ASR_PLAN", "crash"),
+        ],
+        ..Opts::default()
+    };
+    let r = rig("startcrash", opts);
+    r.engine.load_model(&model_ref(&r.dir)).unwrap();
+    // Loaded as far as the scheduler knows, with the child lost while idle.
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pids(&r.dir)[0].to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    until("the loss is seen", || r.state() == "failed");
+    assert_eq!(r.engine.default_model_state().reason, Some("model_crashed"));
+    assert_eq!(r.cohere_active(), Some(false));
+    assert_error(&post(&r, &[ALIAS]).await, 500, "transcription_failed");
+    assert_eq!((pids(&r.dir).len(), runs(&r.dir).len()), (3, 1));
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whisper_by_name_works_under_a_cohere_default() {
+    let r = rig("byname", Opts::default());
+    for model in [TURBO, "base"] {
+        let a = post(&r, &[("model", model)]).await;
+        assert_text(&a, model, "whisper answer");
+    }
+    // Whisper takes the languages Cohere lacks.
+    let a = post(&r, &[("model", TURBO), ("language", "sv")]).await;
+    assert_text(&a, TURBO, "whisper answer");
+    assert_eq!(r.heard(), [TURBO, "base", TURBO]);
+    assert_eq!(pids(&r.dir), Vec::<u64>::new());
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
+    assert_eq!(r.state(), "not_loaded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_and_busy_requests_are_not_failures() {
     let r = rig("busy", Opts::default());
     r.engine.set_deleting(COHERE, true);
     assert_error(&post(&r, &[ALIAS]).await, 409, "model_busy");
     r.engine.set_deleting(COHERE, false);
-    let request = TranscribeRequest {
-        id: "r".into(),
-        lane: Lane::Interactive,
-        model: model_ref(&r.dir),
-        audio: Arc::new(vec![0.0; 32_000]),
-        opts: DecodeOptions::default(),
-        cancel: Arc::new(AtomicBool::new(true)),
-        named: false,
-    };
     assert!(matches!(
-        r.engine.run(&request),
+        r.engine.run(&request(&r, Arc::new(AtomicBool::new(true)))),
         Err(EngineError::Cancelled)
     ));
-    assert_eq!(r.heard(), Vec::<String>::new());
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 0, 0));
+    r.untouched();
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn three_failures_open_the_breaker_for_five_minutes() {
-    let env = vec![("FAKE_ASR_PLAN", "failed,failed,failed,ok")];
+async fn a_busy_helper_is_a_429_and_not_a_failure() {
     let r = rig(
-        "breaker",
+        "helperbusy",
         Opts {
-            env,
+            helper_sched: SchedulerConfig {
+                states: 1,
+                max_interactive_waiting: 0,
+            },
             ..Opts::default()
         },
     );
-    for _ in 0..3 {
-        assert_text(&post(&r, &[ALIAS]).await, TURBO, "whisper answer");
+    for model in EVERY {
+        assert_error(&post(&r, &[model]).await, 429, "rate_limit_exceeded");
     }
-    let mut open = counts(0, 0, 0, 3, 0);
-    open["breaker_open"] = json!(true);
-    assert_eq!(r.fallbacks(), open);
-    assert_text(&post(&r, &[ALIAS]).await, TURBO, "whisper answer");
-    assert_eq!(runs(&r.dir).len(), 3, "the helper is left alone");
-    assert_eq!(r.fallbacks()["breaker"], 1);
-    let status = get(&r, "/hark/v1/status").await.json();
-    open["breaker"] = json!(1);
-    assert_eq!(status["fallbacks"], open);
-    assert_eq!(status["degraded"], false);
-    // A job submitted now runs on whisper from the start.
-    let id = submit(&r, &[ALIAS]).await;
-    assert_eq!(wait_job(&r, &id, "succeeded").await["model"], TURBO);
-    assert_eq!(r.fallbacks()["breaker"], 2);
-    // The named model still tries the helper.
-    r.later.store(299, Ordering::SeqCst);
-    assert_text(&post(&r, &[NAMED]).await, COHERE, SAID);
-    assert_eq!(r.fallbacks()["breaker_open"], true);
-    r.later.store(301, Ordering::SeqCst);
-    assert_eq!(r.fallbacks()["breaker_open"], false);
-    assert_text(&post(&r, &[ALIAS]).await, COHERE, SAID);
-    assert_eq!(r.fallbacks()["breaker"], 2);
+    assert!(matches!(
+        r.engine.run(&request(&r, Arc::default())),
+        Err(EngineError::Busy { .. })
+    ));
+    r.untouched();
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1246,43 +1386,33 @@ async fn wait_job(r: &Rig, id: &str, want: &str) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_runs_end_to_end_on_one_engine() {
     let r = rig("job", Opts::default());
-    for (fields, model, said) in [
-        (vec![ALIAS], COHERE, SAID),
-        (vec![NAMED], COHERE, SAID),
-        (vec![ALIAS, ("language", "zh")], TURBO, "whisper answer"),
-    ] {
-        let id = submit(&r, &fields).await;
-        assert_eq!(wait_job(&r, &id, "succeeded").await["model"], model);
+    for model in EVERY {
+        let id = submit(&r, &[model]).await;
+        assert_eq!(wait_job(&r, &id, "succeeded").await["model"], COHERE);
         let a = get(&r, &format!("/hark/v1/jobs/{id}/result")).await;
         assert_eq!(a.status, StatusCode::OK, "{}", a.body);
-        assert_eq!(a.json()["text"], said);
+        assert_eq!(a.json()["text"], SAID);
     }
-    assert_eq!(r.fallbacks(), counts(1, 0, 0, 0, 0));
-    let fields = [NAMED, ("language", "zh")];
-    let a = send(&r, upload("/hark/v1/jobs", &fields, 2.0)).await;
-    assert_error(&a, 400, "unsupported_language");
-    assert_eq!(a.json()["error"]["param"], "language");
+    r.untouched();
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_job_chunk_that_fails_after_its_retry_fails_the_job() {
-    let env = vec![("FAKE_ASR_PLAN", "crash")];
+async fn a_job_chunk_survives_one_crash() {
+    let env = vec![("FAKE_ASR_PLAN", "crash,ok")];
     let r = rig(
-        "jobfail",
+        "jobcrash",
         Opts {
             env,
             ..Opts::default()
         },
     );
     let id = submit(&r, &[ALIAS]).await;
-    wait_job(&r, &id, "failed").await;
+    wait_job(&r, &id, "succeeded").await;
+    let a = get(&r, &format!("/hark/v1/jobs/{id}/result")).await;
+    assert_eq!(a.json()["text"], SAID);
     assert_eq!(runs(&r.dir).len(), 2);
-    assert_eq!(
-        r.heard(),
-        Vec::<String>::new(),
-        "a job never changes engine"
-    );
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 0, 0));
+    r.untouched();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1300,8 +1430,31 @@ async fn the_default_switches_to_cohere_and_back() {
     };
     let back = rig("back", opts);
     assert_text(&post(&back, &[ALIAS]).await, "base", "whisper answer");
+    assert_eq!(back.state(), "ready");
     assert_eq!(pids(&back.dir), Vec::<u64>::new());
+    let a = post(&back, &[ALIAS, ("language", "sv")]).await;
+    assert_text(&a, "base", "whisper answer");
     assert_text(&post(&back, &[NAMED]).await, COHERE, SAID);
+    assert_text(&post(&back, &[CUSTOM]).await, COHERE, SAID);
+    assert_eq!(back.failures(), failures(0, 0, 0, 0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cohere_beside_a_whisper_default_fails_without_whisper() {
+    let opts = Opts {
+        default_model: "base",
+        tune: helper_gone,
+        ..Opts::default()
+    };
+    let r = rig("beside", opts);
+    for model in [CUSTOM, NAMED] {
+        let a = post(&r, &[model]).await;
+        assert_error(&a, 503, "model_unavailable");
+    }
+    r.untouched();
+    assert_eq!(r.failures(), failures(0, 0, 2, 0, 0));
+    // The default's own state is not Cohere's.
+    assert_eq!(r.state(), "not_loaded");
 }
 
 #[test]
@@ -1311,18 +1464,8 @@ fn dropping_the_engine_leaves_no_child() {
     r.engine
         .transcribe(&model, &[0.0; 32_000], &DecodeOptions::default())
         .unwrap();
-    let engine = WhisperEngine::with_backend(
-        Whisper {
-            says: "",
-            fails: false,
-            model: Mutex::default(),
-            heard: Arc::default(),
-        },
-        SCHED,
-    )
-    .with_helper(
+    let engine = WhisperEngine::with_backend(Whisper::default(), SCHED).with_helper(
         HelperBackend::new(config(&r.dir, &[], &plenty(), Timing::default())),
-        Registry::new(Vec::new(), Default::default()),
         SCHED,
     );
     engine
@@ -1347,14 +1490,12 @@ fn a_cohere_default_without_helper_or_model_logs_errors_and_still_starts() {
     ] {
         assert!(errors.iter().any(|l| l.contains(want)), "{want}:\n{log}");
     }
-    assert_eq!(
-        d.get("/hark/v1/status").json()["fallbacks"],
-        counts(0, 0, 0, 0, 0)
-    );
-    // An alias with no whisper to stand in answers with whisper's error.
+    let status = d.get("/hark/v1/status").json();
+    assert_eq!(status["default_model_state"]["state"], "not_loaded");
+    // The missing model file answers an alias as it answers any model that is not installed.
     let a = d.transcribe(&wav(1.0), "whisper-1");
-    assert_eq!(a.status, 503, "{}", a.body);
-    assert!(d.log().contains("answering with whisper instead of cohere"));
+    assert_eq!(a.status, 404, "{}", a.body);
+    assert_eq!(a.json()["error"]["code"], "model_not_found");
 
     let d = support::start("asr-back", &engine("base"), &env);
     assert!(!d.log().contains("asr helper"), "{}", d.log());
@@ -1364,8 +1505,18 @@ fn helper_gone(c: &mut HelperConfig) {
     c.helper = "/nonexistent/asr-helper".into();
 }
 
-/// An interactive request made through an alias.
-fn alias_request(r: &Rig, cancel: Arc<AtomicBool>) -> TranscribeRequest {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_child_serves_whatever_the_free_memory_says() {
+    let r = rig("live-child", Opts::default());
+    assert_text(&post(&r, &[ALIAS]).await, COHERE, SAID);
+    r.free.store(100, Ordering::SeqCst);
+    let id = submit(&r, &[ALIAS]).await;
+    assert_eq!(wait_job(&r, &id, "succeeded").await["model"], COHERE);
+    r.untouched();
+}
+
+/// An interactive request for Cohere, as the engine gets it.
+fn request(r: &Rig, cancel: Arc<AtomicBool>) -> TranscribeRequest {
     TranscribeRequest {
         id: "r".into(),
         lane: Lane::Interactive,
@@ -1373,95 +1524,7 @@ fn alias_request(r: &Rig, cancel: Arc<AtomicBool>) -> TranscribeRequest {
         audio: Arc::new(vec![0.0; 32_000]),
         opts: DecodeOptions::default(),
         cancel,
-        named: false,
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_alias_job_settles_on_whisper_when_cohere_cannot_run() {
-    /// Tag, what breaks before the rig and after it, and the counters.
-    type Case = (&'static str, fn(&mut Opts), fn(&Path), Value);
-    let cases: [Case; 4] = [
-        (
-            "nohelper",
-            |o| o.tune = helper_gone,
-            |_| (),
-            counts(0, 0, 1, 0, 0),
-        ),
-        (
-            "nomodel",
-            |_| (),
-            |dir| std::fs::remove_file(dir.join("models").join(COHERE_FILE)).unwrap(),
-            counts(0, 0, 1, 0, 0),
-        ),
-        (
-            "nodevice",
-            |o| o.tune = |c| c.device = None,
-            |_| (),
-            counts(0, 0, 1, 0, 0),
-        ),
-        (
-            "noroom",
-            |o| o.free = Arc::new(AtomicU64::new(3111)),
-            |_| (),
-            counts(0, 1, 0, 0, 0),
-        ),
-    ];
-    for (tag, set, after, counted) in cases {
-        let mut opts = Opts::default();
-        set(&mut opts);
-        let r = rig(tag, opts);
-        after(&r.dir);
-        let id = submit(&r, &[ALIAS]).await;
-        let job = wait_job(&r, &id, "succeeded").await;
-        assert_eq!(job["model"], TURBO, "{tag}");
-        let a = get(&r, &format!("/hark/v1/jobs/{id}/result")).await;
-        assert_eq!(a.json()["text"], "whisper answer", "{tag}");
-        assert_eq!(r.heard(), [TURBO], "{tag}");
-        assert_eq!(r.fallbacks(), counted, "{tag}");
-        assert_eq!(pids(&r.dir), Vec::<u64>::new(), "{tag}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_named_job_never_settles_on_whisper() {
-    let opts = Opts {
-        tune: helper_gone,
-        free: Arc::new(AtomicU64::new(100)),
-        ..Opts::default()
-    };
-    let r = rig("namedjob", opts);
-    let id = submit(&r, &[NAMED]).await;
-    let job = wait_job(&r, &id, "failed").await;
-    assert_eq!(job["model"], COHERE);
-    assert_eq!(
-        job["error"],
-        format!("could not load model: {COHERE}: the asr helper is not installed")
-    );
-    assert_eq!(r.heard(), Vec::<String>::new());
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 0, 0));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_job_beside_a_live_child_stays_on_cohere_whatever_the_memory() {
-    let free = Arc::new(AtomicU64::new(1 << 20));
-    let r = rig(
-        "livejob",
-        Opts {
-            free: free.clone(),
-            ..Opts::default()
-        },
-    );
-    r.engine.load_model(&model_ref(&r.dir)).unwrap();
-    free.store(100, Ordering::SeqCst);
-    let id = submit(&r, &[ALIAS]).await;
-    assert_eq!(wait_job(&r, &id, "succeeded").await["model"], COHERE);
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 0, 0));
-    // Once the child is gone the same memory sends the next job to whisper.
-    assert!(r.engine.unload_model(COHERE).unwrap());
-    let id = submit(&r, &[ALIAS]).await;
-    assert_eq!(wait_job(&r, &id, "succeeded").await["model"], TURBO);
-    assert_eq!(r.fallbacks(), counts(0, 1, 0, 0, 0));
 }
 
 #[test]
@@ -1500,7 +1563,7 @@ fn a_cancel_stops_a_respawn_and_reaps_the_child() {
 }
 
 #[test]
-fn a_cancelled_request_stops_the_respawn_and_leaves_the_breaker_alone() {
+fn a_cancelled_request_stops_the_respawn_and_is_not_a_failure() {
     let env = vec![
         ("FAKE_ASR_HELLO_PLAN", "ok,silent"),
         ("FAKE_ASR_PLAN", "crash"),
@@ -1513,7 +1576,7 @@ fn a_cancelled_request_stops_the_respawn_and_leaves_the_breaker_alone() {
         },
     );
     let cancel = Arc::new(AtomicBool::new(false));
-    let request = alias_request(&r, cancel.clone());
+    let request = request(&r, cancel.clone());
     let started = Instant::now();
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -1527,8 +1590,8 @@ fn a_cancelled_request_stops_the_respawn_and_leaves_the_breaker_alone() {
     });
     until("the respawned child is reaped", || !alive(pids(&r.dir)[1]));
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(r.heard(), Vec::<String>::new());
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 0, 0));
+    r.untouched();
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
 }
 
 #[test]
@@ -1570,18 +1633,8 @@ fn a_close_stops_a_load_and_a_later_load_works() {
 fn dropping_the_engine_stops_a_load() {
     let dir = scratch("dropload");
     let env = [("FAKE_ASR_HELLO", "silent")];
-    let engine = WhisperEngine::with_backend(
-        Whisper {
-            says: "",
-            fails: false,
-            model: Mutex::default(),
-            heard: Arc::default(),
-        },
-        SCHED,
-    )
-    .with_helper(
+    let engine = WhisperEngine::with_backend(Whisper::default(), SCHED).with_helper(
         HelperBackend::new(config(&dir, &env, &plenty(), Timing::default())),
-        Registry::new(Vec::new(), Default::default()),
         SCHED,
     );
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1592,7 +1645,6 @@ fn dropping_the_engine_stops_a_load() {
         audio: Arc::new(vec![0.0; 32_000]),
         opts: DecodeOptions::default(),
         cancel: cancel.clone(),
-        named: true,
     };
     // The cancelled request returns at once and leaves the load running.
     std::thread::scope(|s| {
@@ -1610,38 +1662,6 @@ fn dropping_the_engine_stops_a_load() {
     assert!(!alive(pid));
 }
 
-#[test]
-fn one_failed_load_counts_once_however_many_requests_it_failed() {
-    let env = vec![("FAKE_ASR_HELLO_PLAN", "held,error")];
-    let r = rig(
-        "shared-load",
-        Opts {
-            env,
-            ..Opts::default()
-        },
-    );
-    let ask = || r.engine.run(&alias_request(&r, Arc::default()));
-    std::thread::scope(|s| {
-        let asked: Vec<_> = (0..3).map(|_| s.spawn(ask)).collect();
-        until("three requests wait for the load", || {
-            pids(&r.dir).len() == 1 && r.engine.status().queues.interactive == 3
-        });
-        std::fs::write(r.dir.join("release"), b"").unwrap();
-        for request in asked {
-            assert_eq!(request.join().unwrap().unwrap().model, Some(TURBO));
-        }
-    });
-    assert_eq!(pids(&r.dir).len(), 1);
-    assert_eq!(r.fallbacks(), counts(0, 0, 3, 0, 0));
-    assert_eq!(ask().unwrap().model, Some(TURBO));
-    assert_eq!(r.fallbacks(), counts(0, 0, 4, 0, 0), "two loads failed");
-    assert_eq!(ask().unwrap().model, Some(TURBO));
-    let mut open = counts(0, 0, 5, 0, 0);
-    open["breaker_open"] = json!(true);
-    assert_eq!(r.fallbacks(), open);
-    assert_eq!(pids(&r.dir).len(), 3);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_respawn_refused_for_memory_keeps_its_type() {
     let free = Arc::new(AtomicU64::new(1 << 20));
@@ -1657,15 +1677,15 @@ async fn a_respawn_refused_for_memory_keeps_its_type() {
     r.engine.load_model(&model_ref(&r.dir)).unwrap();
     free.store(100, Ordering::SeqCst);
     // The first attempt crashes the child, the retry is refused a new one.
-    assert_text(&post(&r, &[ALIAS]).await, TURBO, "whisper answer");
-    assert_eq!(r.fallbacks(), counts(0, 1, 0, 0, 0));
-    let a = post(&r, &[NAMED]).await;
+    let a = post(&r, &[ALIAS]).await;
     assert_error(&a, 503, "insufficient_gpu_memory");
+    assert_error(&post(&r, &[NAMED]).await, 503, "insufficient_gpu_memory");
     assert_eq!(pids(&r.dir).len(), 1);
     // A later run that fails on a new child is a run failure, not the old refusal.
     free.store(1 << 20, Ordering::SeqCst);
     assert_error(&post(&r, &[NAMED]).await, 500, "transcription_failed");
     assert_eq!(pids(&r.dir).len(), 2);
+    r.untouched();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1681,14 +1701,8 @@ async fn a_respawn_that_cannot_load_keeps_its_type() {
             ..Opts::default()
         },
     );
-    assert_text(&post(&r, &[ALIAS]).await, TURBO, "whisper answer");
-    assert_eq!(r.fallbacks(), counts(0, 0, 1, 0, 0));
-    assert_error(&post(&r, &[NAMED]).await, 503, "model_unavailable");
-    let id = submit(&r, &[NAMED]).await;
-    assert_eq!(
-        wait_job(&r, &id, "failed").await["error"],
-        format!("could not load model: {COHERE}: device_unavailable: no such device")
-    );
+    let message = format!("{COHERE} could not be loaded: device_unavailable: no such device");
+    fails_through_every_name(&r, 503, "model_unavailable", &message).await;
 }
 
 #[test]
@@ -1733,6 +1747,7 @@ async fn a_missing_helper_leaves_no_path_in_any_error() {
         status["last_error"]["message"],
         format!("could not load model: {COHERE}: the asr helper is not installed")
     );
+    assert!(!status.to_string().contains("nonexistent"), "{status}");
     let id = submit(&r, &[NAMED]).await;
     let error = wait_job(&r, &id, "failed").await["error"].clone();
     assert!(!error.as_str().unwrap().contains('/'), "{error}");
@@ -1785,68 +1800,475 @@ async fn a_refused_default_is_not_told_to_use_the_default() {
     }
 }
 
+/// Asked through the API, as a client would.
+async fn status(r: &Rig) -> Value {
+    let a = get(r, "/hark/v1/status").await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    a.json()
+}
+
+async fn unload(r: &Rig) {
+    let path = format!("/hark/v1/models/{COHERE}/unload");
+    let request = Request::post(path).header("host", "127.0.0.1:8797");
+    let a = send(r, request.body(Body::empty()).unwrap()).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+}
+
+fn model_state(state: &str) -> Value {
+    json!({"state": state, "reason": null, "message": null, "need_mib": null, "free_mib": null})
+}
+
+fn waiting(free_mib: u64) -> Value {
+    json!({"state": "waiting_for_gpu_memory", "reason": "insufficient_gpu_memory",
+        "message": NO_ROOM.replace("100 MiB free", &format!("{free_mib} MiB free")),
+        "need_mib": 3112, "free_mib": free_mib})
+}
+
+fn failed(reason: &str, message: &str) -> Value {
+    json!({"state": "failed", "reason": reason, "message": message,
+        "need_mib": null, "free_mib": null})
+}
+
+/// Several looks of the self-load.
+fn some_ticks() {
+    std::thread::sleep(TICK * 15);
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failing_job_chunk_feeds_the_breaker() {
-    let env = vec![("FAKE_ASR_PLAN", "failed")];
+async fn status_has_the_cohere_counts_and_the_last_failure() {
+    let r = rig("status", Opts::default());
+    let s = status(&r).await;
+    assert_eq!(s["default_model_state"], model_state("not_loaded"));
+    assert_eq!(
+        s["cohere"],
+        json!({"failures": failures(0, 0, 0, 0, 0), "last_failure": null})
+    );
+    assert_text(&post(&r, &[ALIAS]).await, COHERE, SAID);
+    let s = status(&r).await;
+    assert_eq!(s["default_model_state"], model_state("ready"));
+    assert_eq!(r.cohere_active(), Some(true));
+    assert_error(
+        &post(&r, &[ALIAS, ("language", "sv")]).await,
+        400,
+        "unsupported_language",
+    );
+    let s = status(&r).await;
+    assert_eq!(s["cohere"]["failures"], failures(1, 0, 0, 0, 0));
+    let last = &s["cohere"]["last_failure"];
+    assert_eq!(last.as_object().unwrap().len(), 3, "{last}");
+    assert_eq!(last["reason"], "unsupported_language");
+    assert_eq!(
+        last["message"],
+        "cohere-transcribe-2 does not support the language `sv`"
+    );
+    let time = last["time"].as_str().unwrap();
+    let shape: String = time
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
+    assert_eq!(shape, "0000-00-00T00:00:00Z", "{time}");
+    // An unload through the API is not a failure.
+    unload(&r).await;
+    assert_eq!(
+        status(&r).await["default_model_state"],
+        model_state("not_loaded")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cohere_default_reports_loading_then_ready() {
+    let opts = Opts {
+        env: vec![("FAKE_ASR_HELLO", "held_ok")],
+        ..Opts::default()
+    };
+    let r = rig("loading", opts);
+    let engine = r.engine.clone();
+    let model = model_ref(&r.dir);
+    let load = std::thread::spawn(move || engine.load_model(&model));
+    until("the child starts", || pids(&r.dir).len() == 1);
+    assert_eq!(
+        status(&r).await["default_model_state"],
+        model_state("loading")
+    );
+    assert_ne!(r.cohere_active(), Some(true));
+    std::fs::write(r.dir.join("release"), b"").unwrap();
+    load.join().unwrap().unwrap();
+    assert_eq!(
+        status(&r).await["default_model_state"],
+        model_state("ready")
+    );
+    assert_eq!(r.cohere_active(), Some(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cohere_default_that_failed_says_so_and_is_not_active() {
     let r = rig(
-        "jobbreaker",
+        "stfailed",
+        Opts {
+            tune: helper_gone,
+            ..Opts::default()
+        },
+    );
+    r.engine.preload(&model_ref(&r.dir)).unwrap_err();
+    assert_eq!(
+        status(&r).await["default_model_state"],
+        failed(
+            "model_unavailable",
+            "cohere-transcribe-2 could not be loaded: the asr helper is not installed"
+        )
+    );
+    // Loaded, then gone for good: the scheduler counts it, the status does not call it active.
+    let env = vec![("FAKE_ASR_PLAN", "crash")];
+    let r = rig(
+        "stcrash",
         Opts {
             env,
             ..Opts::default()
         },
     );
-    for n in 1..=3 {
-        assert_eq!(r.fallbacks()["breaker_open"], false, "before job {n}");
-        let id = submit(&r, &[NAMED]).await;
-        wait_job(&r, &id, "failed").await;
-    }
-    assert_eq!(r.fallbacks()["breaker_open"], true);
+    assert_error(&post(&r, &[ALIAS]).await, 500, "model_crashed");
+    assert_eq!(
+        status(&r).await["default_model_state"],
+        failed(
+            "model_crashed",
+            "cohere-transcribe-2 crashed: the asr helper exited during a run"
+        )
+    );
+    assert_eq!(r.cohere_active(), Some(false));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn errors_of_the_whisper_stand_in_never_feed_the_breaker() {
-    let env = vec![("FAKE_ASR_PLAN", "failed")];
-    let r = rig(
-        "standin",
-        Opts {
-            env,
-            whisper_fails: true,
-            ..Opts::default()
-        },
+async fn a_whisper_default_reports_not_loaded_loading_ready_and_failed() {
+    let opts = Opts {
+        default_model: "base",
+        ..Opts::default()
+    };
+    let r = rig("stwhisper", opts);
+    let state = |s: Value| s["default_model_state"].clone();
+    assert_eq!(state(status(&r).await), model_state("not_loaded"));
+    let base = ModelRef {
+        id: "base",
+        path: r.dir.join("models/ggml-base.bin"),
+    };
+    r.broken.store(true, Ordering::SeqCst);
+    r.engine.load_model(&base).unwrap_err();
+    assert_eq!(
+        state(status(&r).await),
+        failed(
+            "model_unavailable",
+            "could not load model: cannot read <path>"
+        )
     );
-    for _ in 0..3 {
-        let a = post(&r, &[ALIAS, ("language", "zh")]).await;
-        assert_error(&a, 500, "transcription_failed");
-        let id = submit(&r, &[ALIAS, ("language", "zh")]).await;
-        wait_job(&r, &id, "failed").await;
+    r.broken.store(false, Ordering::SeqCst);
+    r.hold.store(true, Ordering::SeqCst);
+    let (engine, model) = (r.engine.clone(), base.clone());
+    let load = std::thread::spawn(move || engine.load_model(&model));
+    until("whisper loads", || r.loads.lock().unwrap().len() == 2);
+    assert_eq!(state(status(&r).await), model_state("loading"));
+    r.hold.store(false, Ordering::SeqCst);
+    load.join().unwrap().unwrap();
+    assert_eq!(state(status(&r).await), model_state("ready"));
+    assert!(r.engine.unload_model("base").unwrap());
+    assert_eq!(state(status(&r).await), model_state("not_loaded"));
+    // Whisper's own error text is as it was.
+    r.broken.store(true, Ordering::SeqCst);
+    let a = post(&r, &[ALIAS]).await;
+    assert_error(&a, 503, "model_unavailable");
+    assert_eq!(
+        a.json()["error"]["message"],
+        format!("model could not be loaded (request {})", a.request_id)
+    );
+    assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
+}
+
+fn self_loading(free: u64) -> Opts {
+    Opts {
+        free: Arc::new(AtomicU64::new(free)),
+        self_load: Some(TICK),
+        ..Opts::default()
     }
-    assert_eq!(r.fallbacks(), counts(6, 0, 0, 0, 0));
-    // Two helper failures, each with a failing stand-in: still one short of the breaker.
-    for _ in 0..2 {
-        assert_error(&post(&r, &[ALIAS]).await, 500, "transcription_failed");
-    }
-    assert_eq!(r.fallbacks(), counts(6, 0, 0, 2, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_busy_helper_never_falls_back() {
-    let r = rig(
-        "helperbusy",
-        Opts {
-            helper_sched: SchedulerConfig {
-                states: 1,
-                max_interactive_waiting: 0,
-            },
-            ..Opts::default()
-        },
-    );
-    for _ in 0..3 {
-        assert_error(&post(&r, &[ALIAS]).await, 429, "rate_limit_exceeded");
-    }
+async fn a_default_refused_at_preload_loads_once_there_is_room() {
+    let r = rig("self-preload", self_loading(100));
     assert!(matches!(
-        r.engine.run(&alias_request(&r, Arc::default())),
-        Err(EngineError::Busy { .. })
+        r.engine.preload(&model_ref(&r.dir)),
+        Err(EngineError::NoGpuMemory { .. })
     ));
-    assert_eq!(r.heard(), Vec::<String>::new());
-    assert_eq!(r.fallbacks(), counts(0, 0, 0, 0, 0));
+    assert_eq!(status(&r).await["default_model_state"], waiting(100));
+    some_ticks();
+    assert_eq!(pids(&r.dir), Vec::<u64>::new(), "started while refused");
+    r.free.store(200, Ordering::SeqCst);
+    until("the free memory is seen", || {
+        r.engine.default_model_state().free_mib == Some(200)
+    });
+    assert_eq!(status(&r).await["default_model_state"], waiting(200));
+    r.free.store(4000, Ordering::SeqCst);
+    until("the child loads by itself", || r.state() == "ready");
+    some_ticks();
+    assert_eq!((pids(&r.dir).len(), runs(&r.dir).len()), (1, 0));
+    assert_eq!(r.cohere_active(), Some(true));
+    r.untouched();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_respawn_refused_after_a_crash_happens_once_there_is_room() {
+    let mut opts = self_loading(1 << 20);
+    opts.env = vec![("FAKE_ASR_PLAN", "crash,ok")];
+    let r = rig("self-respawn", opts);
+    r.engine.load_model(&model_ref(&r.dir)).unwrap();
+    r.free.store(100, Ordering::SeqCst);
+    assert_error(&post(&r, &[ALIAS]).await, 503, "insufficient_gpu_memory");
+    // The scheduler still counts the model loaded.
+    assert_eq!(status(&r).await["default_model_state"], waiting(100));
+    assert_eq!(r.cohere_active(), Some(false));
+    some_ticks();
+    assert_eq!(pids(&r.dir).len(), 1, "started while refused");
+    r.free.store(4000, Ordering::SeqCst);
+    until("the child is respawned", || r.state() == "ready");
+    assert_eq!((pids(&r.dir).len(), runs(&r.dir).len()), (2, 1));
+    assert_eq!(r.cohere_active(), Some(true));
+    assert_text(&post(&r, &[ALIAS]).await, COHERE, SAID);
+    assert_eq!(pids(&r.dir).len(), 2);
+    r.untouched();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_refused_in_a_request_loads_once_there_is_room() {
+    let r = rig("self-request", self_loading(100));
+    assert_error(&post(&r, &[ALIAS]).await, 503, "insufficient_gpu_memory");
+    r.free.store(4000, Ordering::SeqCst);
+    until("the child loads by itself", || r.state() == "ready");
+    assert_eq!(pids(&r.dir).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_does_not_wait_for_the_next_look() {
+    let mut opts = self_loading(100);
+    opts.self_load = Some(Duration::from_secs(3600));
+    let r = rig("self-slow", opts);
+    assert_error(&post(&r, &[ALIAS]).await, 503, "insufficient_gpu_memory");
+    r.free.store(4000, Ordering::SeqCst);
+    assert_text(&post(&r, &[ALIAS]).await, COHERE, SAID);
+}
+
+#[test]
+fn an_engine_waiting_for_memory_drops_at_once() {
+    let dir = scratch("self-idle");
+    let free = Arc::new(AtomicU64::new(100));
+    let engine =
+        WhisperEngine::with_backends(Whisper::default(), Whisper::default(), COHERE, SCHED)
+            .with_helper(
+                HelperBackend::new(config(&dir, &[], &free, Timing::default())),
+                SCHED,
+            )
+            .with_self_load(Duration::from_secs(60));
+    engine.preload(&model_ref(&dir)).unwrap_err();
+    assert_eq!(engine.default_model_state().state, "waiting_for_gpu_memory");
+    let stopping = Instant::now();
+    drop(engine);
+    assert!(stopping.elapsed() < Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_loads_after_an_api_unload_or_during_a_delete() {
+    // Refused before it was ever loaded.
+    let r = rig("self-unload", self_loading(100));
+    r.engine.preload(&model_ref(&r.dir)).unwrap_err();
+    unload(&r).await;
+    assert_eq!(
+        status(&r).await["default_model_state"],
+        model_state("not_loaded")
+    );
+    r.free.store(4000, Ordering::SeqCst);
+    some_ticks();
+    assert_eq!(pids(&r.dir), Vec::<u64>::new());
+    // Loaded, its child lost and the respawn refused.
+    let mut opts = self_loading(1 << 20);
+    opts.env = vec![("FAKE_ASR_PLAN", "crash")];
+    let r = rig("self-unload2", opts);
+    r.engine.load_model(&model_ref(&r.dir)).unwrap();
+    r.free.store(100, Ordering::SeqCst);
+    assert_error(&post(&r, &[ALIAS]).await, 503, "insufficient_gpu_memory");
+    unload(&r).await;
+    r.free.store(4000, Ordering::SeqCst);
+    some_ticks();
+    assert_eq!(pids(&r.dir).len(), 1);
+    // Being deleted.
+    let r = rig("self-delete", self_loading(100));
+    r.engine.preload(&model_ref(&r.dir)).unwrap_err();
+    r.engine.set_deleting(COHERE, true);
+    r.free.store(4000, Ordering::SeqCst);
+    some_ticks();
+    r.engine.set_deleting(COHERE, false);
+    some_ticks();
+    assert_eq!(pids(&r.dir), Vec::<u64>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unload_during_a_background_load_still_holds() {
+    let mut opts = self_loading(100);
+    opts.env = vec![("FAKE_ASR_HELLO", "held_ok")];
+    let r = rig("self-race", opts);
+    r.engine.preload(&model_ref(&r.dir)).unwrap_err();
+    r.free.store(4000, Ordering::SeqCst);
+    until("the background load starts", || pids(&r.dir).len() == 1);
+    let engine = r.engine.clone();
+    let unload = std::thread::spawn(move || engine.unload_model(COHERE));
+    std::thread::sleep(TICK * 5);
+    std::fs::write(r.dir.join("release"), b"").unwrap();
+    assert!(unload.join().unwrap().unwrap(), "it was loaded");
+    until("the child is gone", || !alive(pids(&r.dir)[0]));
+    some_ticks();
+    assert_eq!(pids(&r.dir).len(), 1);
+    assert_eq!(r.state(), "not_loaded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_refusal_for_memory_is_retried_and_only_when_asked_to() {
+    let mut opts = self_loading(1 << 20);
+    opts.env = vec![("FAKE_ASR_HELLO", "error")];
+    let r = rig("self-error", opts);
+    r.engine.preload(&model_ref(&r.dir)).unwrap_err();
+    some_ticks();
+    assert_eq!(pids(&r.dir).len(), 1);
+    // Without `preload`, and for a whisper default, nothing is looked at.
+    let never = Opts {
+        free: Arc::new(AtomicU64::new(100)),
+        ..Opts::default()
+    };
+    let mut beside = self_loading(100);
+    beside.default_model = "base";
+    for (tag, opts) in [("self-off", never), ("self-beside", beside)] {
+        let r = rig(tag, opts);
+        r.engine.load_model(&model_ref(&r.dir)).unwrap_err();
+        r.free.store(4000, Ordering::SeqCst);
+        some_ticks();
+        assert_eq!(pids(&r.dir), Vec::<u64>::new(), "{tag}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_loads_in_the_background_once_shutdown_began() {
+    let r = rig("self-stop", self_loading(100));
+    r.engine.preload(&model_ref(&r.dir)).unwrap_err();
+    r.engine.begin_shutdown();
+    r.free.store(4000, Ordering::SeqCst);
+    some_ticks();
+    assert_eq!(pids(&r.dir), Vec::<u64>::new());
+    // A request still being drained loads for itself.
+    assert_text(&post(&r, &[ALIAS]).await, COHERE, SAID);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_engine_stops_a_background_load() {
+    let r = rig("self-drop", Opts::default());
+    let env = [("FAKE_ASR_HELLO", "held")];
+    let engine =
+        WhisperEngine::with_backends(Whisper::default(), Whisper::default(), COHERE, SCHED)
+            .with_helper(
+                HelperBackend::new(config(&r.dir, &env, &r.free, Timing::default())),
+                SCHED,
+            )
+            .with_self_load(TICK);
+    r.free.store(100, Ordering::SeqCst);
+    engine.preload(&model_ref(&r.dir)).unwrap_err();
+    r.free.store(4000, Ordering::SeqCst);
+    until("the background load starts", || pids(&r.dir).len() == 1);
+    let pid = pids(&r.dir)[0];
+    let stopping = Instant::now();
+    drop(engine);
+    assert!(stopping.elapsed() < Duration::from_secs(10));
+    assert!(!alive(pid));
+}
+
+/// Runs as its own process: the daemon's signal handlers are process wide.
+#[test]
+#[ignore = "run by a_stopping_daemon_loads_nothing_in_the_background"]
+fn stopping_daemon() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let shutdown = Shutdown::install().unwrap();
+        let r = rig("self-signal", self_loading(100));
+        r.engine.preload(&model_ref(&r.dir)).unwrap_err();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = tokio::spawn(serve_on(listener, r.state.clone(), shutdown));
+        let signalled = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(signalled.success());
+        server.await.unwrap().unwrap();
+        r.free.store(4000, Ordering::SeqCst);
+        some_ticks();
+        assert_eq!(pids(&r.dir), Vec::<u64>::new());
+    });
+}
+
+#[test]
+fn a_stopping_daemon_loads_nothing_in_the_background() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "stopping_daemon", "--ignored"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+/// Keeps every log line of the test binary once one test asks for it.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn warnings(&self, about: &str) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains(about))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_failed_cohere_request_logs_one_warning_with_its_reason() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let opts = Opts {
+        free: Arc::new(AtomicU64::new(100)),
+        ..Opts::default()
+    };
+    let r = rig("logged", opts);
+    for (language, code) in [
+        ("en", "insufficient_gpu_memory"),
+        ("sv", "unsupported_language"),
+    ] {
+        let a = post(&r, &[ALIAS, ("language", language)]).await;
+        let lines = log.warnings(&a.request_id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("cohere request failed"), "{lines:?}");
+        assert!(lines[0].contains(code), "{lines:?}");
+    }
+    let id = submit(&r, &[ALIAS]).await;
+    wait_job(&r, &id, "failed").await;
+    let lines = log.warnings("cohere request failed");
+    let of_job: Vec<_> = lines.iter().filter(|l| l.contains(&id)).collect();
+    assert_eq!(of_job.len(), 1, "{lines:?}");
 }

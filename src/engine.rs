@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 #[cfg(any(feature = "vulkan", feature = "metal"))]
 use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use whisper_rs::{
     DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext,
@@ -12,7 +14,7 @@ use whisper_rs::{
     WhisperVadContextParams, WhisperVadParams,
 };
 
-use crate::asr_helper::{self, HelperBackend, HelperConfig, Timing};
+use crate::asr_helper::{self, Down, Health, HelperBackend, HelperConfig, Timing};
 use crate::config::{Config, Device, EngineConfig};
 use crate::guard;
 use crate::models::{Family, Registry, catalog_entry, supports_language};
@@ -22,8 +24,9 @@ use crate::pipeline::{
 };
 use crate::scheduler::{
     Backend, ChunkDone, ChunkFailure, ChunkOut, ChunkRequest, ChunkTask, DeviceStatus, Lane,
-    LoadReport, Scheduler, SchedulerConfig, StatusReport,
+    LoadReport, Scheduler, SchedulerConfig, StatusReport, rfc3339_utc,
 };
+use crate::server::strip_paths;
 
 pub const MIN_SAMPLES: usize = MIN_CHUNK;
 
@@ -33,6 +36,8 @@ const WARMUP_PCM: &[u8] = include_bytes!("../assets/warmup.s16le");
 const GUEST_MARGIN_MIB: u64 = 512;
 /// How long the default model must be unused before an idle device recycle, when it is pinned.
 const PINNED_RECYCLE_QUIET: Duration = Duration::from_secs(60);
+/// How often a default refused for GPU memory is checked for room.
+const SELF_LOAD_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default)]
 pub struct DecodeOptions {
@@ -80,6 +85,109 @@ pub enum EngineError {
         need_mib: u64,
         free_mib: u64,
     },
+    /// The helper is missing or could not start a child.
+    #[error("{model} could not be loaded: {why}")]
+    Unavailable { model: &'static str, why: String },
+    /// The child crashed or hung, and again on the retry.
+    #[error("{model} crashed twice on this request: {why}")]
+    Crashed { model: &'static str, why: String },
+}
+
+impl EngineError {
+    /// The code a failed Cohere request is counted under; `None` for a busy or cancelled one.
+    pub fn failure_code(&self) -> Option<&'static str> {
+        Some(match self {
+            EngineError::UnsupportedLanguage { .. } => "unsupported_language",
+            EngineError::NoGpuMemory { .. } => "insufficient_gpu_memory",
+            EngineError::Load(_) | EngineError::Unavailable { .. } => "model_unavailable",
+            EngineError::Crashed { .. } => "model_crashed",
+            EngineError::Run(_) => "transcription_failed",
+            EngineError::Cancelled
+            | EngineError::Busy { .. }
+            | EngineError::ModelBusy(_)
+            | EngineError::KeywordsTooLong { .. } => return None,
+        })
+    }
+}
+
+/// Failed Cohere requests and jobs, by error code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CohereFailures {
+    pub unsupported_language: u64,
+    pub insufficient_gpu_memory: u64,
+    pub model_unavailable: u64,
+    pub model_crashed: u64,
+    pub transcription_failed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CohereFailure {
+    pub reason: &'static str,
+    pub message: String,
+    pub time: String,
+}
+
+/// The `cohere` object of the status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CohereReport {
+    pub failures: CohereFailures,
+    pub last_failure: Option<CohereFailure>,
+}
+
+/// The `default_model_state` object of the status.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DefaultModelState {
+    /// `ready`, `loading`, `not_loaded`, `waiting_for_gpu_memory` or `failed`.
+    pub state: &'static str,
+    pub reason: Option<&'static str>,
+    pub message: Option<String>,
+    pub need_mib: Option<u64>,
+    pub free_mib: Option<u64>,
+}
+
+impl DefaultModelState {
+    fn of(state: &'static str) -> DefaultModelState {
+        DefaultModelState {
+            state,
+            reason: None,
+            message: None,
+            need_mib: None,
+            free_mib: None,
+        }
+    }
+
+    fn because(state: &'static str, error: &EngineError) -> DefaultModelState {
+        let (need_mib, free_mib) = match error {
+            EngineError::NoGpuMemory {
+                need_mib, free_mib, ..
+            } => (Some(*need_mib), Some(*free_mib)),
+            _ => (None, None),
+        };
+        DefaultModelState {
+            reason: error.failure_code(),
+            message: Some(strip_paths(&error.to_string())),
+            need_mib,
+            free_mib,
+            ..DefaultModelState::of(state)
+        }
+    }
+}
+
+/// A helper load failure in the words a client may see.
+fn unavailable(model: &'static str, error: EngineError) -> EngineError {
+    match error {
+        EngineError::Load(detail) => {
+            let why = detail
+                .strip_prefix(model)
+                .and_then(|d| d.strip_prefix(": "))
+                .unwrap_or(&detail);
+            EngineError::Unavailable {
+                model,
+                why: strip_paths(why),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Ends `NoGpuMemory::model` when the refused model is the default itself.
@@ -106,8 +214,6 @@ pub struct TranscribeRequest {
     pub opts: DecodeOptions,
     /// Set when the client is gone; the driver stops submitting chunks.
     pub cancel: Arc<AtomicBool>,
-    /// The request's model string is the catalog id itself, not an alias: no fallback.
-    pub named: bool,
 }
 
 /// One chunk of a job: runs on the batch lane and yields the segments with absolute times.
@@ -123,64 +229,6 @@ pub struct JobChunk {
     /// Language to decode with; `None` auto-detects.
     pub language: Option<String>,
     pub cancel: Arc<AtomicBool>,
-}
-
-/// Helper failures within `BREAKER_WINDOW` that open the breaker.
-const BREAKER_FAILURES: usize = 3;
-const BREAKER_WINDOW: Duration = Duration::from_secs(600);
-const BREAKER_OPEN: Duration = Duration::from_secs(300);
-
-/// The `fallbacks` object of the status: alias requests whisper took over, by reason.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct FallbackStatus {
-    pub language: u64,
-    pub no_memory: u64,
-    pub unavailable: u64,
-    pub failed: u64,
-    pub breaker: u64,
-    pub breaker_open: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Reason {
-    Language,
-    NoMemory,
-    Unavailable,
-    Failed,
-    Breaker,
-}
-
-/// Opens for 5 min on the third helper failure within 10 min.
-#[derive(Debug, Default)]
-pub struct Breaker {
-    failures: VecDeque<Instant>,
-    open_until: Option<Instant>,
-}
-
-impl Breaker {
-    pub fn record_failure(&mut self, now: Instant) {
-        self.failures.push_back(now);
-        if self.failures.len() > BREAKER_FAILURES {
-            self.failures.pop_front();
-        }
-        if self.failures.len() == BREAKER_FAILURES
-            && now.saturating_duration_since(self.failures[0]) <= BREAKER_WINDOW
-        {
-            self.open_until = Some(now + BREAKER_OPEN);
-        }
-    }
-
-    pub fn is_open(&self, now: Instant) -> bool {
-        self.open_until.is_some_and(|until| now < until)
-    }
-}
-
-#[derive(Default)]
-struct Fallbacks {
-    counts: FallbackStatus,
-    breaker: Breaker,
-    /// The helper's failed starts at the last load failure the breaker took.
-    failed_starts: u64,
 }
 
 fn is_cohere(id: &str) -> bool {
@@ -284,21 +332,39 @@ pub trait Transcriber: Send + Sync + 'static {
         StatusReport::default()
     }
 
-    /// True when a request for `model` made through an alias goes to whisper before any decoding.
-    /// `settle` is for a job, which cannot change engine later: it also asks whether `model` can run.
-    fn alias_fallback(
+    /// Refuses a language `model` cannot take, before any audio is decoded.
+    fn check_language(
         &self,
-        _request_id: &str,
-        model: &str,
+        request_id: &str,
+        model: &'static str,
         language: Option<&str>,
-        _settle: bool,
-    ) -> bool {
-        lacks_language(model, language)
+    ) -> Result<(), EngineError> {
+        match language {
+            Some(l) if lacks_language(model, language) => {
+                let e = EngineError::UnsupportedLanguage {
+                    model,
+                    language: l.to_string(),
+                };
+                self.note_failure(request_id, model, &e);
+                Err(e)
+            }
+            _ => Ok(()),
+        }
     }
 
-    fn fallbacks(&self) -> FallbackStatus {
-        FallbackStatus::default()
+    /// Counts and logs a request or job that `model` failed, when it is a Cohere model.
+    fn note_failure(&self, _request_id: &str, _model: &str, _error: &EngineError) {}
+
+    fn cohere(&self) -> CohereReport {
+        CohereReport::default()
     }
+
+    fn default_model_state(&self) -> DefaultModelState {
+        DefaultModelState::of("not_loaded")
+    }
+
+    /// The daemon is stopping: nothing is loaded in the background any more. Does not block.
+    fn begin_shutdown(&self) {}
 }
 
 /// True when `code` is a language whisper knows (ISO-639-1 and the few three-letter codes it adds).
@@ -1315,18 +1381,84 @@ pub struct WhisperEngine<B: Backend = WhisperBackend> {
     prompt_style: PromptStyle,
     /// Runs the Cohere models; Linux only.
     helper: Option<CohereSched>,
-    /// Finds the whisper model that stands in for Cohere.
-    registry: Option<Registry>,
-    fallbacks: Mutex<Fallbacks>,
-    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    /// The configured default model, when it resolves.
+    default_id: Option<&'static str>,
+    default_load: DefaultLoad,
+    cohere: Mutex<CohereReport>,
+}
+
+/// Whisper's loads of the default model, for `default_model_state`.
+#[derive(Default)]
+struct DefaultLoad {
+    /// Calls under way that load it when it is not resident.
+    pending: AtomicUsize,
+    /// How the last load failed, until one works.
+    failed: Mutex<Option<DefaultModelState>>,
 }
 
 /// The helper's scheduler; dropping it leaves no child behind.
-struct CohereSched(Scheduler<HelperBackend>);
+struct CohereSched {
+    sched: Arc<Scheduler<HelperBackend>>,
+    /// Held by a background load and by an unload, so that no load outlives an unload.
+    turn: Arc<Mutex<()>>,
+    self_load: Option<SelfLoad>,
+}
+
+/// The thread that loads a default refused for GPU memory.
+struct SelfLoad {
+    stop: Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+impl CohereSched {
+    fn new(helper: HelperBackend, cfg: SchedulerConfig) -> CohereSched {
+        CohereSched {
+            sched: Arc::new(Scheduler::new(helper, cfg)),
+            turn: Arc::default(),
+            self_load: None,
+        }
+    }
+}
 
 impl Drop for CohereSched {
     fn drop(&mut self) {
-        self.0.backend().close();
+        let backend = self.sched.backend();
+        backend.retire();
+        backend.close();
+        if let Some(SelfLoad { stop, thread }) = self.self_load.take() {
+            drop(stop);
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Every `every`, loads or respawns a model refused for GPU memory once it fits, until `stop`
+/// is dropped.
+fn self_load(
+    sched: &Scheduler<HelperBackend>,
+    turn: &Mutex<()>,
+    every: Duration,
+    stop: &Receiver<()>,
+) {
+    while stop.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+        let backend = sched.backend();
+        let Some(model) = backend.refused_model_with_room() else {
+            continue;
+        };
+        let loaded = sched
+            .status(DeviceStatus::default())
+            .models
+            .iter()
+            .any(|m| m.id == model.id);
+        if loaded {
+            backend.revive();
+            continue;
+        }
+        let _turn = turn.lock().unwrap_or_else(|p| p.into_inner());
+        if backend.waiting_for_memory() {
+            // The backend records and logs the outcome of the start.
+            let _ = sched.load_model(model);
+        }
     }
 }
 
@@ -1434,8 +1566,7 @@ impl WhisperEngine {
                 states: 1,
                 ..sched_cfg
             };
-            let helper = helper_backend(&pick, default.id, reserve);
-            CohereSched(Scheduler::new(helper, cfg))
+            CohereSched::new(helper_backend(&pick, default.id, reserve), cfg)
         });
         WhisperEngine {
             pick,
@@ -1448,9 +1579,9 @@ impl WhisperEngine {
             vad_failed: AtomicBool::new(false),
             prompt_style,
             helper,
-            registry: None,
-            fallbacks: Mutex::default(),
-            clock: Box::new(Instant::now),
+            default_id: default.id,
+            default_load: DefaultLoad::default(),
+            cohere: Mutex::default(),
         }
     }
 
@@ -1485,7 +1616,6 @@ impl WhisperEngine {
             },
             default,
         );
-        engine.registry = Some(registry.clone());
         engine.configure_residency(
             cfg.engine.max_loaded_models,
             (cfg.engine.idle_unload_secs > 0)
@@ -1509,6 +1639,9 @@ impl WhisperEngine {
         engine.sched.configure_gpu_retry(
             (cfg.engine.gpu_retry_secs > 0).then(|| Duration::from_secs(cfg.engine.gpu_retry_secs)),
         );
+        if cfg.engine.preload {
+            engine = engine.with_self_load(SELF_LOAD_EVERY);
+        }
         engine
     }
 }
@@ -1527,34 +1660,40 @@ impl<B: Backend> WhisperEngine<B> {
             vad_failed: AtomicBool::new(false),
             prompt_style: PromptStyle::default(),
             helper: None,
-            registry: None,
-            fallbacks: Mutex::default(),
-            clock: Box::new(Instant::now),
+            default_id: None,
+            default_load: DefaultLoad::default(),
+            cohere: Mutex::default(),
         }
     }
 
-    /// Adds the Cohere engine over `helper`; `registry` finds the whisper model that stands in.
+    /// Adds the Cohere engine over `helper`.
     pub fn with_helper(
         mut self,
         helper: HelperBackend,
-        registry: Registry,
         sched_cfg: SchedulerConfig,
     ) -> WhisperEngine<B> {
         let sched_cfg = SchedulerConfig {
             states: 1,
             ..sched_cfg
         };
-        self.helper = Some(CohereSched(Scheduler::new(helper, sched_cfg)));
-        self.registry = Some(registry);
+        self.helper = Some(CohereSched::new(helper, sched_cfg));
         self
     }
 
-    /// Replaces the breaker's clock.
-    pub fn with_clock(
-        mut self,
-        clock: impl Fn() -> Instant + Send + Sync + 'static,
-    ) -> WhisperEngine<B> {
-        self.clock = Box::new(clock);
+    /// Loads or respawns a pinned Cohere default refused for GPU memory, looking every `every`.
+    pub fn with_self_load(mut self, every: Duration) -> WhisperEngine<B> {
+        if let Some(helper) = &mut self.helper
+            && self.pinned_id.is_some_and(is_cohere)
+        {
+            helper.sched.backend().enable_self_loading();
+            let (sched, turn) = (helper.sched.clone(), helper.turn.clone());
+            let (stop, stopped) = mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("hark-asr-load".into())
+                .spawn(move || self_load(&sched, &turn, every, &stopped))
+                .expect("spawn self-load thread");
+            helper.self_load = Some(SelfLoad { stop, thread });
+        }
         self
     }
 
@@ -1569,6 +1708,7 @@ impl<B: Backend> WhisperEngine<B> {
         WhisperEngine {
             guests: pins_whisper(Some(pinned_id)).then(|| Scheduler::new(guests, sched_cfg)),
             pinned_id: Some(pinned_id),
+            default_id: Some(pinned_id),
             ..Self::with_backend(primary, sched_cfg)
         }
     }
@@ -1578,7 +1718,7 @@ impl<B: Backend> WhisperEngine<B> {
         if let Some(helper) = &self.helper
             && is_cohere(id)
         {
-            return Sched::Cohere(&helper.0);
+            return Sched::Cohere(&helper.sched);
         }
         Sched::Whisper(match &self.guests {
             Some(guests) if self.pinned_id != Some(id) => guests,
@@ -1602,20 +1742,28 @@ impl<B: Backend> WhisperEngine<B> {
         }
         if let Some(helper) = &self.helper {
             let pinned = self.pinned_id.is_some_and(is_cohere);
-            helper.0.configure_residency(1, idle.filter(|_| !pinned));
+            helper
+                .sched
+                .configure_residency(1, idle.filter(|_| !pinned));
         }
     }
 
     fn run_chunk(&self, req: ChunkRequest) -> Result<ChunkDone, EngineError> {
-        match self.sched_for(req.model.id) {
+        let id = req.model.id;
+        self.watch_default(id, || match self.sched_for(id) {
             Sched::Cohere(sched) => {
                 let (audio, span) = (req.task.audio.clone(), req.task.span);
-                sched.run_chunk(req).map_err(|e| match e {
-                    // A run that failed for want of a child keeps the type of the refused start.
-                    EngineError::Run(_) => {
-                        sched.backend().take_start_error(&audio, span).unwrap_or(e)
-                    }
-                    other => other,
+                sched.run_chunk(req).map_err(|e| {
+                    // A run that failed for want of a child keeps the type of the refused start,
+                    // and one that lost two children says so.
+                    let e = match e {
+                        EngineError::Run(_) => sched
+                            .backend()
+                            .take_run_error(&audio, span, id)
+                            .unwrap_or(e),
+                        other => other,
+                    };
+                    unavailable(id, e)
                 })
             }
             Sched::Whisper(sched) => {
@@ -1626,7 +1774,40 @@ impl<B: Backend> WhisperEngine<B> {
                 }
                 done
             }
+        })
+    }
+
+    /// Runs `call`, which loads model `id` when it is not resident, noting how the default fares.
+    fn watch_default<T>(
+        &self,
+        id: &str,
+        call: impl FnOnce() -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        if self.default_id != Some(id) {
+            return call();
         }
+        self.default_load.pending.fetch_add(1, Ordering::SeqCst);
+        let done = call();
+        match &done {
+            Ok(_) => *self.default_failure() = None,
+            Err(e @ (EngineError::Load(_) | EngineError::NoGpuMemory { .. })) => {
+                *self.default_failure() = Some(DefaultModelState::because("failed", e));
+            }
+            Err(_) => {}
+        }
+        self.default_load.pending.fetch_sub(1, Ordering::SeqCst);
+        done
+    }
+
+    fn default_failure(&self) -> std::sync::MutexGuard<'_, Option<DefaultModelState>> {
+        self.default_load
+            .failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn cohere_lock(&self) -> std::sync::MutexGuard<'_, CohereReport> {
+        self.cohere.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn record_request(&self, id: &'static str, run_secs: f64, audio_secs: f64) {
@@ -1634,63 +1815,6 @@ impl<B: Backend> WhisperEngine<B> {
             Sched::Cohere(sched) => sched.record_request(id, run_secs, audio_secs),
             Sched::Whisper(sched) => sched.record_request(id, run_secs, audio_secs),
         }
-    }
-
-    fn fallbacks_lock(&self) -> std::sync::MutexGuard<'_, Fallbacks> {
-        self.fallbacks.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Why a job submitted now could not run on the helper.
-    fn helper_unfit(&self, id: &str) -> Option<Reason> {
-        let helper = self.helper.as_ref()?.0.backend();
-        if helper.cannot_run(self.registry.as_ref()?, catalog_entry(id)?) {
-            return Some(Reason::Unavailable);
-        }
-        helper.no_room().then_some(Reason::NoMemory)
-    }
-
-    /// Feeds the breaker when `e` is a failure of the helper; a failed load counts once, however
-    /// many requests it failed.
-    fn note_helper_failure(&self, e: &EngineError) -> Option<Reason> {
-        let reason = match e {
-            EngineError::NoGpuMemory { .. } => Reason::NoMemory,
-            EngineError::Load(_) => Reason::Unavailable,
-            EngineError::Run(_) => Reason::Failed,
-            _ => return None,
-        };
-        let now = (self.clock)();
-        let mut state = self.fallbacks_lock();
-        let starts = self
-            .helper
-            .as_ref()
-            .map_or(0, |h| h.0.backend().failed_starts());
-        if matches!(reason, Reason::Failed)
-            || std::mem::replace(&mut state.failed_starts, starts) != starts
-        {
-            state.breaker.record_failure(now);
-        }
-        Some(reason)
-    }
-
-    /// Counts and logs one request going to whisper.
-    fn count_fallback(&self, request_id: &str, reason: Reason, error: Option<&EngineError>) {
-        {
-            let counts = &mut self.fallbacks_lock().counts;
-            *match reason {
-                Reason::Language => &mut counts.language,
-                Reason::NoMemory => &mut counts.no_memory,
-                Reason::Unavailable => &mut counts.unavailable,
-                Reason::Failed => &mut counts.failed,
-                Reason::Breaker => &mut counts.breaker,
-            } += 1;
-        }
-        let detail = error.map(|e| crate::server::strip_paths(&e.to_string()));
-        tracing::warn!(
-            request_id,
-            reason = ?reason,
-            detail = detail.as_deref().unwrap_or_default(),
-            "answering with whisper instead of cohere"
-        );
     }
 
     pub fn pick(&self) -> &DevicePick {
@@ -1831,66 +1955,138 @@ impl LanguagePin {
 
 impl<B: Backend> Transcriber for WhisperEngine<B> {
     fn preload(&self, model: &ModelRef) -> Result<(), EngineError> {
-        let loaded = match self.sched_for(model.id) {
-            Sched::Cohere(sched) => sched.preload(model.clone()),
+        let loaded = self.watch_default(model.id, || match self.sched_for(model.id) {
+            Sched::Cohere(sched) => sched
+                .preload(model.clone())
+                .map_err(|e| unavailable(model.id, e)),
             Sched::Whisper(sched) => sched.preload(model.clone()),
-        };
+        });
         // Leaves a VAD context in the pool for the first request.
         self.detect_speech(&warmup_clip());
         loaded
     }
 
     fn load_model(&self, model: &ModelRef) -> Result<(), EngineError> {
-        match self.sched_for(model.id) {
-            Sched::Cohere(sched) => sched.load_model(model.clone()),
+        self.watch_default(model.id, || match self.sched_for(model.id) {
+            Sched::Cohere(sched) => sched
+                .load_model(model.clone())
+                .map_err(|e| unavailable(model.id, e)),
             Sched::Whisper(sched) => sched.load_model(model.clone()),
-        }
+        })
     }
 
     fn unload_model(&self, id: &str) -> Result<bool, EngineError> {
+        if self.default_id == Some(id) {
+            *self.default_failure() = None;
+        }
         match self.sched_for(id) {
-            Sched::Cohere(sched) => sched.unload_model(id),
+            Sched::Cohere(sched) => {
+                let _turn = self
+                    .helper
+                    .as_ref()
+                    .map(|h| h.turn.lock().unwrap_or_else(|p| p.into_inner()));
+                sched.backend().forget();
+                sched.unload_model(id)
+            }
             Sched::Whisper(sched) => sched.unload_model(id),
         }
     }
 
     fn set_deleting(&self, id: &str, on: bool) {
         match self.sched_for(id) {
-            Sched::Cohere(sched) => sched.set_deleting(id, on),
+            Sched::Cohere(sched) => {
+                sched.set_deleting(id, on);
+                if on {
+                    sched.backend().forget();
+                }
+            }
             Sched::Whisper(sched) => sched.set_deleting(id, on),
         }
     }
 
-    fn alias_fallback(
-        &self,
-        request_id: &str,
-        model: &str,
-        language: Option<&str>,
-        settle: bool,
-    ) -> bool {
-        if !is_cohere(model) {
-            return false;
-        }
-        let now = (self.clock)();
-        let reason = if lacks_language(model, language) {
-            Reason::Language
-        } else if self.fallbacks_lock().breaker.is_open(now) {
-            Reason::Breaker
-        } else if let Some(unfit) = settle.then(|| self.helper_unfit(model)).flatten() {
-            unfit
-        } else {
-            return false;
+    fn note_failure(&self, request_id: &str, model: &str, error: &EngineError) {
+        let Some(reason) = error.failure_code().filter(|_| is_cohere(model)) else {
+            return;
         };
-        self.count_fallback(request_id, reason, None);
-        true
+        let message = strip_paths(&error.to_string());
+        tracing::warn!(request_id, reason, detail = %message, "cohere request failed");
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut report = self.cohere_lock();
+        let failures = &mut report.failures;
+        *match error {
+            EngineError::UnsupportedLanguage { .. } => &mut failures.unsupported_language,
+            EngineError::NoGpuMemory { .. } => &mut failures.insufficient_gpu_memory,
+            EngineError::Load(_) | EngineError::Unavailable { .. } => {
+                &mut failures.model_unavailable
+            }
+            EngineError::Crashed { .. } => &mut failures.model_crashed,
+            _ => &mut failures.transcription_failed,
+        } += 1;
+        report.last_failure = Some(CohereFailure {
+            reason,
+            message,
+            time: rfc3339_utc(secs),
+        });
     }
 
-    fn fallbacks(&self) -> FallbackStatus {
-        let now = (self.clock)();
-        let state = self.fallbacks_lock();
-        FallbackStatus {
-            breaker_open: state.breaker.is_open(now),
-            ..state.counts.clone()
+    fn cohere(&self) -> CohereReport {
+        self.cohere_lock().clone()
+    }
+
+    fn default_model_state(&self) -> DefaultModelState {
+        let Some(id) = self.default_id else {
+            return DefaultModelState::of("not_loaded");
+        };
+        if let Some(helper) = &self.helper
+            && is_cohere(id)
+        {
+            return match helper.sched.backend().health() {
+                Health::Ready => DefaultModelState::of("ready"),
+                Health::Loading => DefaultModelState::of("loading"),
+                Health::NotLoaded => DefaultModelState::of("not_loaded"),
+                Health::Down(Down::NoMemory {
+                    model,
+                    need_mib,
+                    free_mib,
+                }) => DefaultModelState::because(
+                    "waiting_for_gpu_memory",
+                    &EngineError::NoGpuMemory {
+                        model,
+                        need_mib,
+                        free_mib,
+                    },
+                ),
+                Health::Down(Down::Unavailable(detail)) => DefaultModelState::because(
+                    "failed",
+                    &unavailable(id, EngineError::Load(detail)),
+                ),
+                Health::Down(Down::Crashed(why)) => DefaultModelState {
+                    reason: Some("model_crashed"),
+                    message: Some(format!("{id} crashed: {why}")),
+                    ..DefaultModelState::of("failed")
+                },
+            };
+        }
+        let report = match self.sched_for(id) {
+            Sched::Cohere(sched) => sched.status(self.device_status()),
+            Sched::Whisper(sched) => sched.status(self.device_status()),
+        };
+        if report.models.iter().any(|m| m.id == id) {
+            DefaultModelState::of("ready")
+        } else if self.default_load.pending.load(Ordering::SeqCst) > 0 {
+            DefaultModelState::of("loading")
+        } else {
+            self.default_failure()
+                .clone()
+                .unwrap_or_else(|| DefaultModelState::of("not_loaded"))
+        }
+    }
+
+    fn begin_shutdown(&self) {
+        if let Some(helper) = &self.helper {
+            helper.sched.backend().stop_self_loading();
         }
     }
 
@@ -1902,9 +2098,17 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
         }
         // The helper never makes the daemon degraded; its idle state adds no `running` entry.
         if let Some(helper) = &self.helper {
-            let mut helper = helper.0.status(self.device_status());
+            let mut helper = helper.sched.status(self.device_status());
             helper.running.retain(|r| r.status != "idle");
             merge_guests(&mut report, helper);
+        }
+        // The scheduler still counts a Cohere model loaded after its child is gone.
+        if let Some(id) = self.default_id.filter(|id| is_cohere(id))
+            && self.default_model_state().state != "ready"
+        {
+            for model in report.models.iter_mut().filter(|m| m.id == id) {
+                model.active = false;
+            }
         }
         report
     }
@@ -1922,7 +2126,6 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
             audio: Arc::new(audio.to_vec()),
             opts: opts.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
-            named: true,
         })
     }
 
@@ -1969,13 +2172,7 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
             last: chunk.last,
             cancel: chunk.cancel.clone(),
         });
-        // A job never changes engine: its failure only feeds the breaker.
-        if let Err(e) = &done
-            && is_cohere(chunk.model.id)
-        {
-            self.note_helper_failure(e);
-        }
-        let done = done?;
+        let done = done.inspect_err(|e| self.note_failure(&chunk.job_id, chunk.model.id, e))?;
         self.record_request(
             chunk.model.id,
             done.run_secs,
@@ -1985,51 +2182,16 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
     }
 
     fn run(&self, req: &TranscribeRequest) -> Result<Transcription, EngineError> {
-        if !is_cohere(req.model.id) || self.helper.is_none() {
+        if !is_cohere(req.model.id) {
             return self.run_model(req);
         }
-        let language = req.opts.language.as_deref();
-        if req.named {
-            if let Some(l) = language
-                && lacks_language(req.model.id, language)
-            {
-                return Err(EngineError::UnsupportedLanguage {
-                    model: req.model.id,
-                    language: l.to_string(),
-                });
-            }
-        } else if self.alias_fallback(&req.id, req.model.id, language, false) {
-            return self.run_fallback(req);
-        }
-        let done = self.run_model(req);
-        let Err(e) = &done else {
-            return done;
-        };
-        match self.note_helper_failure(e) {
-            Some(reason) if !req.named => {
-                self.count_fallback(&req.id, reason, Some(e));
-                self.run_fallback(req)
-            }
-            _ => done,
-        }
+        self.check_language(&req.id, req.model.id, req.opts.language.as_deref())?;
+        self.run_model(req)
+            .inspect_err(|e| self.note_failure(&req.id, req.model.id, e))
     }
 }
 
 impl<B: Backend> WhisperEngine<B> {
-    /// The whole request on the whisper model that stands in for Cohere.
-    fn run_fallback(&self, req: &TranscribeRequest) -> Result<Transcription, EngineError> {
-        let (entry, path) = self
-            .registry
-            .as_ref()
-            .ok_or_else(|| EngineError::Load("no model registry for the fallback".into()))?
-            .fallback()
-            .map_err(|e| EngineError::Load(e.to_string()))?;
-        self.run_model(&TranscribeRequest {
-            model: ModelRef { id: entry.id, path },
-            ..req.clone()
-        })
-    }
-
     /// Transcribes the request on the model it names.
     fn run_model(&self, req: &TranscribeRequest) -> Result<Transcription, EngineError> {
         let audio: &[f32] = &req.audio;
@@ -2037,7 +2199,6 @@ impl<B: Backend> WhisperEngine<B> {
         let cohere = is_cohere(req.model.id);
         let mut result = Transcription {
             language: opts.language.clone(),
-            model: Some(req.model.id),
             ..Default::default()
         };
         if audio.len() < MIN_SAMPLES {
@@ -2808,28 +2969,6 @@ mod tests {
     }
 
     #[test]
-    fn the_breaker_opens_on_the_third_failure_within_ten_minutes_for_five() {
-        let t0 = Instant::now();
-        let at = |secs: u64| t0 + Duration::from_secs(secs);
-        let mut b = Breaker::default();
-        b.record_failure(at(0));
-        b.record_failure(at(1));
-        assert!(!b.is_open(at(1)));
-        b.record_failure(at(600));
-        assert!(b.is_open(at(600)));
-        assert!(b.is_open(at(899)));
-        assert!(!b.is_open(at(900)));
-
-        let mut b = Breaker::default();
-        for secs in [0, 301, 601] {
-            b.record_failure(at(secs));
-        }
-        assert!(!b.is_open(at(601)), "spread over more than 10 min");
-        b.record_failure(at(602));
-        assert!(b.is_open(at(602)), "the window slides");
-    }
-
-    #[test]
     fn cohere_words_without_voice_are_kept() {
         let said = vec![seg_with_words(&[
             ("Heard", 0.2, 0.8),
@@ -3397,12 +3536,11 @@ mod pinned_tests {
             states: 2,
             max_interactive_waiting: 8,
         };
-        let registry = Registry::new(vec![dir], Default::default());
         let model = ModelRef {
             id: "cohere-transcribe-2",
             path,
         };
-        (e.with_helper(helper, registry, cfg), model)
+        (e.with_helper(helper, cfg), model)
     }
 
     #[cfg(target_os = "linux")]
@@ -3499,6 +3637,29 @@ mod pinned_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn from_config_self_loads_only_a_pinned_preloaded_cohere_default() {
+        assert_eq!(SELF_LOAD_EVERY, Duration::from_secs(10));
+        let mut cfg = Config::default();
+        cfg.engine.device = Device::Cpu;
+        cfg.vad.enabled = false;
+        let registry = Registry::new(Vec::new(), Default::default());
+        for (default, pin, preload, on) in [
+            ("cohere-transcribe-2", true, true, true),
+            ("cohere-transcribe-2", true, false, false),
+            ("cohere-transcribe-2", false, true, false),
+            ("large-v3-turbo", true, true, false),
+        ] {
+            cfg.engine.default_model = default.into();
+            cfg.engine.pin_default_model = pin;
+            cfg.engine.preload = preload;
+            let e = WhisperEngine::from_config(&cfg, &registry);
+            let helper = e.helper.as_ref().unwrap();
+            assert_eq!(helper.self_load.is_some(), on, "{default} {pin} {preload}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn the_helper_is_told_the_default_and_what_a_pinned_whisper_still_needs() {
         let dir = std::env::temp_dir().join(format!("hark-engine-{}-reserve", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3517,7 +3678,7 @@ mod pinned_tests {
             cfg.engine.default_model = default.into();
             cfg.engine.pin_default_model = pin;
             let e = WhisperEngine::from_config(&cfg, &registry);
-            let helper = e.helper.as_ref().unwrap().0.backend();
+            let helper = e.helper.as_ref().unwrap().sched.backend();
             assert_eq!(helper.default_model(), Some(default));
             assert_eq!(helper.reserve_mib(), reserve, "{default} {pin}");
             let shared = &e.sched.backend().shared;

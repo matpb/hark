@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -169,6 +169,8 @@ enum RunError {
     Chunk(ChunkFailure),
     /// No child could be started for it.
     Start(EngineError),
+    /// The child crashed or hung and was killed.
+    Crashed(String),
 }
 
 impl From<ChunkFailure> for RunError {
@@ -189,6 +191,10 @@ enum Request {
     Close {
         reply: Sender<()>,
     },
+    /// Starts a child again if the last one was refused for GPU memory.
+    Revive {
+        reply: Sender<()>,
+    },
 }
 
 /// Bytes for the child's stdin; `done` hears whether they were written.
@@ -202,33 +208,65 @@ struct MemoryGate {
     reserve_mib: Box<dyn Fn() -> u64 + Send>,
 }
 
-/// The start error of the run over `span` of `audio`.
-struct StartError {
+/// What the attempts at the run over `span` of `audio` ran into.
+struct RunFault {
     audio: Weak<Vec<f32>>,
     span: Span,
-    error: EngineError,
+    /// The start the last attempt was refused.
+    refused: Option<EngineError>,
+    /// Attempts that lost their child, and why the last one did.
+    crashes: u32,
+    why: String,
 }
 
-impl StartError {
+impl RunFault {
     fn is_for(&self, audio: &Arc<Vec<f32>>, span: Span) -> bool {
         std::ptr::eq(self.audio.as_ptr(), Arc::as_ptr(audio)) && self.span == span
     }
 }
 
+/// Why there is no child although one was wanted.
+#[derive(Debug, Clone)]
+pub(crate) enum Down {
+    NoMemory {
+        model: String,
+        need_mib: u64,
+        free_mib: u64,
+    },
+    /// The detail of the load error of a start that failed otherwise.
+    Unavailable(String),
+    Crashed(String),
+}
+
+/// The state of the child.
+#[derive(Debug, Clone)]
+pub(crate) enum Health {
+    Ready,
+    Loading,
+    NotLoaded,
+    Down(Down),
+}
+
 /// What the backend and its supervisor both see.
 struct Shared {
-    helper: PathBuf,
-    has_device: bool,
     default_model: Option<&'static str>,
-    /// Behind a lock so that a job submit can ask while the supervisor is busy.
+    /// Behind a lock so that the self-load can ask while the supervisor is busy.
     gate: Mutex<MemoryGate>,
     /// A child exists, loading or loaded.
     child: AtomicBool,
+    /// The child finished its warm-up.
+    ready: AtomicBool,
     /// Closes not served yet, a drop included; a start gives up while there is one.
     closing: AtomicUsize,
-    failed_starts: AtomicU64,
-    /// Kept until the engine takes them or a start succeeds.
-    start_errors: Mutex<Vec<StartError>>,
+    down: Mutex<Option<Down>>,
+    /// The model of the last load.
+    model: Mutex<Option<ModelRef>>,
+    /// A start refused for memory is retried in the background.
+    self_loading: AtomicBool,
+    /// The daemon is stopping: no background start any more.
+    quitting: AtomicBool,
+    /// Kept until the engine takes them or the audio is gone.
+    faults: Mutex<Vec<RunFault>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -244,6 +282,48 @@ impl Shared {
         let need = MIN_FREE_MIB.saturating_add((gate.reserve_mib)());
         (free < need).then_some((need, free))
     }
+
+    /// Records why there is no child; logs one line when a wait for memory starts and one when it ends.
+    fn set_down(&self, next: Option<Down>, outcome: &str) {
+        let mut down = lock(&self.down);
+        let waited = matches!(*down, Some(Down::NoMemory { .. }));
+        if self.self_loading.load(Ordering::SeqCst) {
+            match &next {
+                Some(Down::NoMemory {
+                    model,
+                    need_mib,
+                    free_mib,
+                }) if !waited => {
+                    tracing::info!(%model, need_mib, free_mib, "waiting for GPU memory");
+                }
+                Some(Down::NoMemory { .. }) => {}
+                _ if waited => tracing::info!(outcome, "stopped waiting for GPU memory"),
+                _ => {}
+            }
+        }
+        *down = next;
+    }
+
+    fn waiting_for_memory(&self) -> bool {
+        matches!(*lock(&self.down), Some(Down::NoMemory { .. }))
+    }
+
+    /// The fault record of the run over `span` of `audio`, made when there is none.
+    fn fault(&self, audio: &Arc<Vec<f32>>, span: Span, note: impl FnOnce(&mut RunFault)) {
+        let mut faults = lock(&self.faults);
+        if let Some(fault) = faults.iter_mut().find(|f| f.is_for(audio, span)) {
+            return note(fault);
+        }
+        let mut fault = RunFault {
+            audio: Arc::downgrade(audio),
+            span,
+            refused: None,
+            crashes: 0,
+            why: String::new(),
+        };
+        note(&mut fault);
+        faults.push(fault);
+    }
 }
 
 /// Marks that a child exists for as long as its session does.
@@ -251,6 +331,7 @@ struct Live(Arc<Shared>);
 
 impl Drop for Live {
     fn drop(&mut self) {
+        self.0.ready.store(false, Ordering::SeqCst);
         self.0.child.store(false, Ordering::SeqCst);
     }
 }
@@ -376,6 +457,16 @@ impl Supervisor {
                     self.shared.closing.fetch_sub(1, Ordering::SeqCst);
                     let _ = reply.send(());
                 }
+                Request::Revive { reply } => {
+                    if self.session.is_none()
+                        && self.shared.waiting_for_memory()
+                        && let Some(model) = self.model.clone()
+                    {
+                        // `start` records the outcome.
+                        let _ = self.start(&model, &AtomicBool::new(false));
+                    }
+                    let _ = reply.send(());
+                }
             }
         }
         self.close();
@@ -393,6 +484,9 @@ impl Supervisor {
         {
             tracing::warn!("the idle asr helper exited or spoke out of turn; killed");
             session.kill();
+            let why = "the idle asr helper exited or spoke out of turn".to_string();
+            self.shared
+                .set_down(Some(Down::Crashed(why)), "the helper was lost");
         }
     }
 
@@ -401,14 +495,36 @@ impl Supervisor {
         abort.load(Ordering::SeqCst) || self.shared.closing.load(Ordering::SeqCst) > 0
     }
 
-    /// Starts a child for `model` and keeps count of the outcome. `Err(None)` when `abort` or a
-    /// close stopped it, which is no failure.
+    /// Starts a child for `model` and records the outcome. `Err(None)` when `abort` or a close
+    /// stopped it, which is no failure.
     fn start(&mut self, model: &ModelRef, abort: &AtomicBool) -> Result<(), Option<EngineError>> {
         let started = self.spawn(model, abort);
         match &started {
-            Ok(()) => lock(&self.shared.start_errors).clear(),
-            Err(Some(_)) => {
-                self.shared.failed_starts.fetch_add(1, Ordering::SeqCst);
+            Ok(()) => {
+                self.shared.set_down(None, "the model is loaded");
+                for fault in lock(&self.shared.faults).iter_mut() {
+                    fault.refused = None;
+                }
+            }
+            Err(Some(EngineError::NoGpuMemory {
+                model,
+                need_mib,
+                free_mib,
+            })) => {
+                let down = Down::NoMemory {
+                    model: model.clone(),
+                    need_mib: *need_mib,
+                    free_mib: *free_mib,
+                };
+                self.shared.set_down(Some(down), "refused");
+            }
+            Err(Some(e)) => {
+                let detail = match e {
+                    EngineError::Load(detail) => detail.clone(),
+                    other => other.to_string(),
+                };
+                self.shared
+                    .set_down(Some(Down::Unavailable(detail)), "the start failed");
             }
             Err(None) => {}
         }
@@ -511,6 +627,7 @@ impl Supervisor {
         match hello.and_then(|()| self.warm_up(&session, abort)) {
             Ok(()) => {
                 self.session = Some(session);
+                self.shared.ready.store(true, Ordering::SeqCst);
                 Ok(())
             }
             Err(why) => {
@@ -624,7 +741,12 @@ impl Supervisor {
             Err(Broken { why, reply }) => {
                 tracing::warn!(reason = %why, "asr helper killed");
                 session.kill();
-                Err(reply.into())
+                self.shared
+                    .set_down(Some(Down::Crashed(why)), "the helper was lost");
+                Err(match reply {
+                    ChunkFailure::Transient(why) => RunError::Crashed(why),
+                    other => other.into(),
+                })
             }
         }
     }
@@ -764,17 +886,19 @@ impl HelperBackend {
     pub fn new(config: HelperConfig) -> HelperBackend {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
-            helper: config.helper.clone(),
-            has_device: config.device.is_some(),
             default_model: config.default_model,
             gate: Mutex::new(MemoryGate {
                 free_mib: config.free_mib,
                 reserve_mib: config.reserve_mib,
             }),
             child: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             closing: AtomicUsize::new(0),
-            failed_starts: AtomicU64::new(0),
-            start_errors: Mutex::default(),
+            down: Mutex::default(),
+            model: Mutex::default(),
+            self_loading: AtomicBool::new(false),
+            quitting: AtomicBool::new(false),
+            faults: Mutex::default(),
         });
         let supervisor = Supervisor {
             config: ChildConfig {
@@ -799,30 +923,89 @@ impl HelperBackend {
         }
     }
 
-    /// Starts that failed so far.
-    pub(crate) fn failed_starts(&self) -> u64 {
-        self.shared.failed_starts.load(Ordering::SeqCst)
-    }
-
-    /// True when no child could be started for `entry` whatever the memory.
-    pub(crate) fn cannot_run(&self, registry: &Registry, entry: &CatalogEntry) -> bool {
-        !self.shared.has_device || !missing_files(&self.shared.helper, registry, entry).is_empty()
-    }
-
-    /// True when there is no child and the memory gate would refuse one.
-    pub(crate) fn no_room(&self) -> bool {
-        !self.shared.child.load(Ordering::SeqCst) && self.shared.short_of_memory().is_some()
-    }
-
-    /// The start error that made the run over `span` of `audio` fail, once.
-    pub(crate) fn take_start_error(
+    /// What the runs over `span` of `audio` of `model` ran into, when it says more than their
+    /// failure: the refused start, or two lost children.
+    pub(crate) fn take_run_error(
         &self,
         audio: &Arc<Vec<f32>>,
         span: Span,
+        model: &'static str,
     ) -> Option<EngineError> {
-        let mut errors = lock(&self.shared.start_errors);
-        let i = errors.iter().position(|e| e.is_for(audio, span))?;
-        Some(errors.swap_remove(i).error)
+        let mut faults = lock(&self.shared.faults);
+        let i = faults.iter().position(|f| f.is_for(audio, span))?;
+        let fault = faults.swap_remove(i);
+        fault.refused.or_else(|| {
+            (fault.crashes >= 2).then_some(EngineError::Crashed {
+                model,
+                why: fault.why,
+            })
+        })
+    }
+
+    pub(crate) fn health(&self) -> Health {
+        if self.shared.child.load(Ordering::SeqCst) {
+            return match self.shared.ready.load(Ordering::SeqCst) {
+                true => Health::Ready,
+                false => Health::Loading,
+            };
+        }
+        match lock(&self.shared.down).clone() {
+            Some(down) => Health::Down(down),
+            None => Health::NotLoaded,
+        }
+    }
+
+    /// The model was unloaded or is being deleted: nothing brings it back by itself.
+    pub(crate) fn forget(&self) {
+        self.shared.set_down(None, "the model was unloaded");
+    }
+
+    pub(crate) fn waiting_for_memory(&self) -> bool {
+        self.shared.waiting_for_memory()
+    }
+
+    pub(crate) fn enable_self_loading(&self) {
+        self.shared.self_loading.store(true, Ordering::SeqCst);
+    }
+
+    /// No background start from now on. Does not block.
+    pub(crate) fn stop_self_loading(&self) {
+        self.shared.quitting.store(true, Ordering::SeqCst);
+    }
+
+    /// The model refused for GPU memory, once the gate would let it start.
+    pub(crate) fn refused_model_with_room(&self) -> Option<ModelRef> {
+        if self.shared.quitting.load(Ordering::SeqCst)
+            || self.shared.child.load(Ordering::SeqCst)
+            || !self.shared.waiting_for_memory()
+        {
+            return None;
+        }
+        let short = self.shared.short_of_memory();
+        if let Some(Down::NoMemory {
+            need_mib, free_mib, ..
+        }) = &mut *lock(&self.shared.down)
+            && let Some((need, free)) = short
+        {
+            (*need_mib, *free_mib) = (need, free);
+        }
+        match short {
+            Some(_) => None,
+            None => lock(&self.shared.model).clone(),
+        }
+    }
+
+    /// Starts a child for a model that is loaded but lost its child to a refused start.
+    pub(crate) fn revive(&self) {
+        let (reply, done) = mpsc::channel();
+        if self.send(Request::Revive { reply }) {
+            let _ = done.recv();
+        }
+    }
+
+    /// Every later start gives up; for the end of the engine.
+    pub(crate) fn retire(&self) {
+        self.shared.closing.fetch_add(1, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -920,6 +1103,7 @@ impl Backend for HelperBackend {
         let started = Instant::now();
         let gone = || EngineError::Load("the asr helper supervisor is gone".into());
         let (reply, loaded) = mpsc::channel();
+        *lock(&self.shared.model) = Some(model.clone());
         if !self.send(Request::Load {
             model: model.clone(),
             reply,
@@ -945,6 +1129,12 @@ impl Backend for HelperBackend {
         self.close();
     }
 
+    /// An admin or idle unload.
+    fn drop_active(&self) {
+        self.forget();
+        self.close();
+    }
+
     fn run(
         &self,
         _state: usize,
@@ -965,9 +1155,13 @@ impl Backend for HelperBackend {
             abort: flag.clone(),
         };
         let gone = || ChunkFailure::Transient("the asr helper supervisor is gone".into());
-        // An earlier attempt's error is stale, and so is one whose audio is gone.
-        lock(&self.shared.start_errors)
-            .retain(|e| e.audio.strong_count() > 0 && !e.is_for(&task.audio, task.span));
+        // An earlier attempt's refusal is stale, and a record without its audio is of no use.
+        lock(&self.shared.faults).retain_mut(|f| {
+            if f.is_for(&task.audio, task.span) {
+                f.refused = None;
+            }
+            f.audio.strong_count() > 0
+        });
         let (reply, answered) = mpsc::channel();
         if !self.send(Request::Run { job, reply }) {
             return Err(gone());
@@ -981,10 +1175,14 @@ impl Backend for HelperBackend {
                 Ok(Err(RunError::Chunk(failure))) => return Err(failure),
                 Ok(Err(RunError::Start(error))) => {
                     let why = error.to_string();
-                    lock(&self.shared.start_errors).push(StartError {
-                        audio: Arc::downgrade(&task.audio),
-                        span: task.span,
-                        error,
+                    self.shared
+                        .fault(&task.audio, task.span, |f| f.refused = Some(error));
+                    return Err(ChunkFailure::Transient(why));
+                }
+                Ok(Err(RunError::Crashed(why))) => {
+                    self.shared.fault(&task.audio, task.span, |f| {
+                        f.crashes += 1;
+                        f.why.clone_from(&why);
                     });
                     return Err(ChunkFailure::Transient(why));
                 }
@@ -992,6 +1190,7 @@ impl Backend for HelperBackend {
                 Err(RecvTimeoutError::Disconnected) => return Err(gone()),
             }
         };
+        lock(&self.shared.faults).retain(|f| !f.is_for(&task.audio, task.span));
         if answer.truncated {
             tracing::warn!("the asr helper truncated its transcript");
         }
@@ -1014,6 +1213,7 @@ impl Backend for HelperBackend {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::io::Write;
+    use std::sync::atomic::AtomicU64;
 
     use super::*;
 
@@ -1108,17 +1308,33 @@ mod tests {
         free.store(100, Ordering::SeqCst);
         assert!(matches!(run(&first), Err(ChunkFailure::Transient(_))));
         let another = task(span);
-        assert!(backend.take_start_error(&another.audio, span).is_none());
-        assert!(backend.take_start_error(&first.audio, other).is_none());
+        assert!(
+            backend
+                .take_run_error(&another.audio, span, model.id)
+                .is_none()
+        );
+        assert!(
+            backend
+                .take_run_error(&first.audio, other, model.id)
+                .is_none()
+        );
         assert!(matches!(
-            backend.take_start_error(&first.audio, span),
+            backend.take_run_error(&first.audio, span, model.id),
             Some(EngineError::NoGpuMemory { free_mib: 100, .. })
         ));
-        assert!(backend.take_start_error(&first.audio, span).is_none());
+        assert!(
+            backend
+                .take_run_error(&first.audio, span, model.id)
+                .is_none()
+        );
         assert!(matches!(run(&first), Err(ChunkFailure::Transient(_))));
         free.store(1 << 20, Ordering::SeqCst);
         assert!(run(&another).is_ok());
-        assert!(backend.take_start_error(&first.audio, span).is_none());
+        assert!(
+            backend
+                .take_run_error(&first.audio, span, model.id)
+                .is_none()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1134,6 +1350,45 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_wait_for_memory_logs_one_line_at_its_start_and_one_at_its_end() {
+        let backend = HelperBackend::new(config(FAKE, Vec::new()));
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let short = |free_mib| {
+            Some(Down::NoMemory {
+                model: "cohere-transcribe-2".into(),
+                need_mib: 3112,
+                free_mib,
+            })
+        };
+        let count = |what: &str| {
+            let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+            text.lines().filter(|l| l.contains(what)).count()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            // Without the self-load nobody waits.
+            backend.shared.set_down(short(1), "refused");
+            backend.forget();
+            assert_eq!(count("waiting for GPU memory"), 0);
+            backend.enable_self_loading();
+            for free in [1, 2, 3] {
+                backend.shared.set_down(short(free), "refused");
+            }
+            assert_eq!(count("waiting for GPU memory"), 1);
+            assert_eq!(count("stopped waiting"), 0);
+            backend.shared.set_down(None, "the model is loaded");
+            backend.shared.set_down(None, "the model is loaded");
+        });
+        assert_eq!(count("stopped waiting for GPU memory"), 1);
+        assert_eq!(count("the model is loaded"), 1);
+        assert_eq!(count("waiting for GPU memory"), 2, "the start and the end");
     }
 
     #[test]

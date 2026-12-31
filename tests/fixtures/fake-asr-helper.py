@@ -98,6 +98,9 @@ def hello():
         while not os.path.exists(os.path.join(state, "release")):
             time.sleep(0.01)
         kind = "error"
+    if kind == "held_ok":
+        while not os.path.exists(os.path.join(state, "release")):
+            time.sleep(0.01)
     if kind == "error":
         message = os.environ.get("FAKE_ASR_MESSAGE", "no such device")
         out({"type": "error", "code": "device_unavailable", "message": message})

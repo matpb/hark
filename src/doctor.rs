@@ -321,10 +321,8 @@ fn check_unit() -> Verdict {
     }
 }
 
-fn probe_port(addr: std::net::SocketAddr) -> PortState {
-    if std::net::TcpListener::bind(addr).is_ok() {
-        return PortState::Free;
-    }
+/// How doctor talks to a hark on `addr`: a short timeout, and loopback for a wildcard bind.
+fn dial(addr: std::net::SocketAddr) -> (ureq::Agent, std::net::SocketAddr) {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(3))
         .build();
@@ -338,6 +336,14 @@ fn probe_port(addr: std::net::SocketAddr) -> PortState {
     } else {
         addr
     };
+    (agent, dial)
+}
+
+fn probe_port(addr: std::net::SocketAddr) -> PortState {
+    if std::net::TcpListener::bind(addr).is_ok() {
+        return PortState::Free;
+    }
+    let (agent, dial) = dial(addr);
     match agent.get(&format!("http://{dial}/health")).call() {
         Ok(r) => match r.into_string() {
             Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
@@ -352,6 +358,54 @@ fn probe_port(addr: std::net::SocketAddr) -> PortState {
             Err(e) => PortState::Other(format!("unreadable /health body: {e}")),
         },
         Err(e) => PortState::Other(format!("/health failed: {e}")),
+    }
+}
+
+/// `GET /hark/v1/status` of the hark on `addr`, with the key of `server.api_key_file` when set.
+fn read_status(addr: std::net::SocketAddr, key_file: &str) -> Result<serde_json::Value, String> {
+    let (agent, dial) = dial(addr);
+    let mut request = agent.get(&format!("http://{dial}/hark/v1/status"));
+    if !key_file.is_empty() {
+        let key = std::fs::read_to_string(expand_tilde(key_file))
+            .map_err(|e| format!("cannot read server.api_key_file: {e}"))?;
+        request = request.set("Authorization", &format!("Bearer {}", key.trim()));
+    }
+    let body = request
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+/// The row for a running hark's default model; `None` for an older hark, which reports none.
+pub fn default_model_state_verdict(status: &serde_json::Value) -> Option<Verdict> {
+    let model = &status["default_model_state"];
+    let state = model["state"].as_str()?;
+    let fine = matches!(state, "ready" | "loading");
+    let mut text = state.to_string();
+    if !fine && let Some(message) = model["message"].as_str() {
+        text = format!("{state}: {message}");
+    }
+    let last = &status["cohere"]["last_failure"];
+    if let Some(message) = last["message"].as_str() {
+        let time = last["time"].as_str().unwrap_or("?");
+        text.push_str(&format!("; last Cohere failure: {message} ({time})"));
+    }
+    Some(if fine {
+        Verdict::Ok(text)
+    } else {
+        Verdict::Warn(text)
+    })
+}
+
+/// The "default model state" row of the hark that answers on `addr`.
+fn check_default_model_state(addr: std::net::SocketAddr, key_file: &str) -> Option<Verdict> {
+    match read_status(addr, key_file) {
+        Ok(status) => default_model_state_verdict(&status),
+        Err(e) => Some(Verdict::Warn(format!(
+            "cannot read the status of the running hark: {e}"
+        ))),
     }
 }
 
@@ -682,11 +736,15 @@ pub fn run_doctor(config: Option<PathBuf>, all: bool) -> i32 {
     }
 
     match cfg.listen_addr() {
-        Ok(addr) => report(
-            "port",
-            &port_verdict(&addr.to_string(), &probe_port(addr)),
-            &mut failed,
-        ),
+        Ok(addr) => {
+            let port = probe_port(addr);
+            report("port", &port_verdict(&addr.to_string(), &port), &mut failed);
+            if matches!(port, PortState::Hark { .. })
+                && let Some(v) = check_default_model_state(addr, &cfg.server.api_key_file)
+            {
+                report("default model state", &v, &mut failed);
+            }
+        }
         Err(e) => report("port", &Verdict::Fail(e.to_string()), &mut failed),
     }
 
@@ -1033,5 +1091,102 @@ mod tests {
             HelperProbe::CannotStart(_)
         ));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_default_model_state_row_warns_unless_ready_or_loading() {
+        use serde_json::json;
+        let row = |state: &str, message: Option<&str>, last: serde_json::Value| {
+            default_model_state_verdict(&json!({
+                "default_model_state": {"state": state, "message": message},
+                "cohere": {"last_failure": last},
+            }))
+        };
+        for state in ["ready", "loading"] {
+            assert_eq!(
+                row(state, None, json!(null)),
+                Some(Verdict::Ok(state.into()))
+            );
+        }
+        assert_eq!(
+            row("not_loaded", None, json!(null)),
+            Some(Verdict::Warn("not_loaded".into()))
+        );
+        for state in ["waiting_for_gpu_memory", "failed"] {
+            assert_eq!(
+                row(state, Some("why"), json!(null)),
+                Some(Verdict::Warn(format!("{state}: why")))
+            );
+        }
+        let last = json!({"reason": "model_crashed", "message": "it crashed", "time": "T"});
+        assert_eq!(
+            row("ready", None, last.clone()),
+            Some(Verdict::Ok(
+                "ready; last Cohere failure: it crashed (T)".into()
+            ))
+        );
+        assert_eq!(
+            row("failed", Some("why"), last),
+            Some(Verdict::Warn(
+                "failed: why; last Cohere failure: it crashed (T)".into()
+            ))
+        );
+        // An older hark has no such key.
+        let old = json!({"version": "0.1.0", "fell_back_from": null});
+        assert_eq!(default_model_state_verdict(&old), None);
+    }
+
+    #[test]
+    fn the_status_of_a_running_hark_is_read_with_the_api_key() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("hark-doctor-{}-status", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("key");
+        std::fs::write(&key, "s3cret\n").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let answers = [
+                ("200 OK", r#"{"default_model_state":{"state":"ready"}}"#),
+                ("200 OK", r#"{"version":"0.1.0"}"#),
+                ("401 Unauthorized", "{}"),
+            ];
+            answers.map(|(code, body)| {
+                let mut stream = listener.accept().unwrap().0;
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0, "closed early");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let length = body.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 {code}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+                String::from_utf8(request).unwrap()
+            })
+        });
+        let wildcard = std::net::SocketAddr::new([0, 0, 0, 0].into(), addr.port());
+        let file = key.display().to_string();
+        assert_eq!(
+            check_default_model_state(wildcard, &file),
+            Some(Verdict::Ok("ready".into()))
+        );
+        assert_eq!(check_default_model_state(addr, ""), None);
+        match check_default_model_state(addr, "") {
+            Some(Verdict::Warn(text)) => {
+                assert!(text.starts_with("cannot read the status of the running hark: "));
+                assert!(text.contains("401"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /hark/v1/status HTTP/1.1\r\n"));
+        assert!(requests[0].contains("\r\nAuthorization: Bearer s3cret\r\n"));
+        assert!(!requests[1].contains("Authorization"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -24,7 +24,7 @@ use crate::engine::{
 use crate::format;
 use crate::format::Spoken;
 use crate::jobs::JobManager;
-use crate::models::{ModelError, ModelInfo, OPENAI_ALIAS, Registry, supports_language};
+use crate::models::{Family, ModelError, ModelInfo, OPENAI_ALIAS, Registry};
 use crate::pipeline::Transcription;
 use crate::scheduler::Lane;
 use crate::speaker_join::Turn;
@@ -352,7 +352,8 @@ async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
     v["jobs"] = json!({"queued": queued, "running": running});
     v["default_model"] = json!(default_model_id(&state));
     v["diarization"] = state.diarizer.status_json();
-    v["fallbacks"] = json!(state.engine.fallbacks());
+    v["default_model_state"] = json!(state.engine.default_model_state());
+    v["cohere"] = json!(state.engine.cohere());
     Json(v)
 }
 
@@ -796,16 +797,45 @@ fn is_path_word(w: &str) -> bool {
 
 /// Client-safe error for an engine failure; the detail goes to the log under `request_id`.
 fn engine_error(e: EngineError, request_id: &str) -> ApiError {
-    match e {
+    match &e {
         EngineError::Load(detail) => {
-            tracing::warn!(request_id, detail = %strip_paths(&detail), "model could not be loaded");
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server_error",
-                "model_unavailable",
-                format!("model could not be loaded (request {request_id})"),
-            )
+            tracing::warn!(request_id, detail = %strip_paths(detail), "model could not be loaded");
         }
+        EngineError::Unavailable { .. } => {
+            tracing::warn!(request_id, detail = %e, "model could not be loaded");
+        }
+        EngineError::NoGpuMemory { .. } => {
+            tracing::warn!(request_id, detail = %e, "no GPU memory for the model");
+        }
+        EngineError::Run(detail) => {
+            tracing::warn!(request_id, detail = %strip_paths(detail), "transcription failed");
+        }
+        _ => {}
+    }
+    client_error(e, request_id)
+}
+
+/// `engine_error` without the log line, for a failure that is logged already.
+fn client_error(e: EngineError, request_id: &str) -> ApiError {
+    match e {
+        EngineError::Load(_) => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "model_unavailable",
+            format!("model could not be loaded (request {request_id})"),
+        ),
+        EngineError::Unavailable { .. } => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "model_unavailable",
+            format!("{e} (request {request_id})"),
+        ),
+        EngineError::Crashed { .. } => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "model_crashed",
+            e.to_string(),
+        ),
         EngineError::Busy { retry_after_secs } => ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
             kind: "rate_limit_error",
@@ -832,28 +862,21 @@ fn engine_error(e: EngineError, request_id: &str) -> ApiError {
         EngineError::UnsupportedLanguage { .. } => {
             ApiError::invalid("language", "unsupported_language", e.to_string())
         }
-        EngineError::NoGpuMemory { .. } => {
-            tracing::warn!(request_id, detail = %e, "no GPU memory for the model");
-            ApiError {
-                retry_after: Some(30),
-                ..ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "server_error",
-                    "insufficient_gpu_memory",
-                    e.to_string(),
-                )
-            }
-        }
-        EngineError::Run(detail) => {
-            let detail = strip_paths(&detail);
-            tracing::warn!(request_id, detail = %detail, "transcription failed");
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
+        EngineError::NoGpuMemory { .. } => ApiError {
+            retry_after: Some(30),
+            ..ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
                 "server_error",
-                "transcription_failed",
-                format!("transcription failed: {detail}"),
+                "insufficient_gpu_memory",
+                e.to_string(),
             )
-        }
+        },
+        EngineError::Run(detail) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "transcription_failed",
+            format!("transcription failed: {}", strip_paths(&detail)),
+        ),
     }
 }
 
@@ -947,20 +970,13 @@ async fn transcribe(
     meta.lane = req.lane.as_str();
     let (entry, path) = state
         .registry
-        .resolve_request(&req.model)
+        .resolve_installed(&req.model)
         .map_err(|e| ApiError::model(e, "model"))?;
-    let named = entry.id == req.model;
     // Refused here so that audio too short for the engine gets the same answer.
-    if named
-        && let Some(language) = &req.opts.language
-        && !supports_language(entry, language)
-    {
-        let e = EngineError::UnsupportedLanguage {
-            model: entry.id,
-            language: language.clone(),
-        };
-        return Err(engine_error(e, id));
-    }
+    state
+        .engine
+        .check_language(id, entry.id, req.opts.language.as_deref())
+        .map_err(|e| client_error(e, id))?;
 
     let bytes = req.audio;
     let limits = DecodeLimits {
@@ -1001,7 +1017,6 @@ async fn transcribe(
             audio: audio.clone(),
             opts: req.opts.clone(),
             cancel,
-            named,
         };
         let out = tokio::task::spawn_blocking(move || {
             let out = engine.run(&job);
@@ -1011,7 +1026,11 @@ async fn transcribe(
         })
         .await
         .map_err(|e| internal_with(e, id))?
-        .map_err(|e| engine_error(e, id))?;
+        // The engine has already logged a failed Cohere request.
+        .map_err(|e| match entry.family {
+            Family::Cohere => client_error(e, id),
+            Family::Whisper => engine_error(e, id),
+        })?;
         if let Some(mut diar) = diar {
             let slots = (&mut diar.0).await.map_err(|e| internal_with(e, id))??;
             turns = slots.turns;
@@ -1050,10 +1069,9 @@ async fn transcribe(
             .into_response(),
         }
     };
-    let answered = result.model.unwrap_or(entry.id);
     response
         .headers_mut()
-        .insert("x-hark-model", HeaderValue::from_static(answered));
+        .insert("x-hark-model", HeaderValue::from_static(entry.id));
     Ok(response)
 }
 
@@ -1211,6 +1229,7 @@ pub async fn serve_on(
     tracing::info!(addr = %listener.local_addr()?, "listening");
     crate::notify::ready();
     let jobs = state.jobs.clone();
+    let engine = state.engine.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
     let jobs_for_signal = jobs.clone();
     let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -1218,6 +1237,7 @@ pub async fn serve_on(
         shutdown.wait().await;
         crate::notify::stopping();
         jobs_for_signal.begin_shutdown();
+        engine.begin_shutdown();
         let _ = signalled_tx.send(());
     });
     let drained = tokio::select! {

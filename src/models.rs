@@ -18,9 +18,6 @@ pub enum Family {
     Cohere,
 }
 
-/// The whisper model that answers an alias request Cohere cannot.
-pub const FALLBACK_MODEL: &str = "large-v3-turbo";
-
 /// The languages Cohere Transcribe 2 takes here; zh and ja are left to whisper.
 const COHERE_LANGUAGES: [&str; 12] = [
     "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "ko", "vi", "ar",
@@ -432,34 +429,6 @@ impl Registry {
         Ok((entry, path))
     }
 
-    /// `resolve_installed` for a request: through an alias, a Cohere model whose file is missing
-    /// still resolves, so that whisper can answer.
-    pub fn resolve_request(
-        &self,
-        id: &str,
-    ) -> Result<(&'static CatalogEntry, PathBuf), ModelError> {
-        match self.resolve_installed(id) {
-            Err(missing @ ModelError::NotInstalled(_)) => {
-                let entry = self.resolve(id)?;
-                if entry.family == Family::Cohere && entry.id != id {
-                    Ok((entry, self.models_dir().join(entry.file)))
-                } else {
-                    Err(missing)
-                }
-            }
-            other => other,
-        }
-    }
-
-    /// The installed `FALLBACK_MODEL`; aliases do not apply to it.
-    pub fn fallback(&self) -> Result<(&'static CatalogEntry, PathBuf), ModelError> {
-        let entry = self.lookup_catalog(FALLBACK_MODEL)?;
-        let path = self
-            .locate(entry)
-            .ok_or_else(|| ModelError::NotInstalled(FALLBACK_MODEL.to_string()))?;
-        Ok((entry, path))
-    }
-
     fn created(path: &std::path::Path) -> u64 {
         std::fs::metadata(path)
             .and_then(|m| m.modified())
@@ -629,29 +598,6 @@ mod tests {
             assert!(!supports_language(cohere, bad), "{bad:?}");
             assert!(!supports_language(turbo, bad), "{bad:?}");
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_missing_cohere_model_resolves_only_through_an_alias() {
-        let (r, dir) = registry_with(
-            &["ggml-tiny.en.bin"],
-            &[("whisper-1", "cohere-transcribe-2"), ("gone", "large-v3")],
-        );
-        let (entry, path) = r.resolve_request("whisper-1").unwrap();
-        assert_eq!(entry.id, "cohere-transcribe-2");
-        assert_eq!(path, dir.join("cohere-transcribe-2.0-Q8_0.gguf"));
-        for id in ["cohere-transcribe-2", "gone"] {
-            assert_eq!(
-                r.resolve_request(id).unwrap_err(),
-                ModelError::NotInstalled(id.into())
-            );
-        }
-        assert_eq!(
-            r.fallback().unwrap_err(),
-            ModelError::NotInstalled("large-v3-turbo".into())
-        );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

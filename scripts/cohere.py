@@ -571,16 +571,17 @@ class Trial:
 
     def check_languages(self):
         clip = self.clip(11)
-        before = self.server.status()["fallbacks"]["language"]
-        for name, model, language, expected in (("g whisper-1 fr", "whisper-1", "fr", COHERE),
-                                                ("g whisper-1 sv", "whisper-1", "sv", WHISPER)):
-            r = self.post(clip, JSON_CLIENT, model=model, language=language)
-            self.say(answered(r, expected), name, f"{describe(r)} (expected {expected})")
-        r = self.post(clip, JSON_CLIENT, model=COHERE, language="sv")
-        self.say(r.status == 400 and code_of(r) == "unsupported_language", "g cohere-transcribe-2 sv",
-                 f"{describe(r)} (expected 400 unsupported_language)")
-        counted = self.server.status()["fallbacks"]["language"] - before
-        self.say(counted == 1, "g fallbacks.language", f"went up by {counted} (expected 1)")
+        before = self.server.status()["cohere"]["failures"]["unsupported_language"]
+        r = self.post(clip, JSON_CLIENT, language="fr")
+        self.say(answered(r, COHERE), "g whisper-1 fr", f"{describe(r)} (expected {COHERE})")
+        for name, model in (("g whisper-1 sv", "whisper-1"), ("g cohere-transcribe-2 sv", COHERE)):
+            r = self.post(clip, JSON_CLIENT, model=model, language="sv")
+            self.say(r.status == 400 and code_of(r) == "unsupported_language", name,
+                     f"{describe(r)} (expected 400 unsupported_language)")
+        counted = self.server.status()["cohere"]["failures"]["unsupported_language"] - before
+        self.say(counted == 2, "g cohere.failures", f"unsupported_language went up by {counted} (expected 2)")
+        r = self.post(clip, JSON_CLIENT, model=WHISPER)
+        self.say(answered(r, WHISPER), "whisper by name", f"{describe(r)} (expected {WHISPER})")
 
     def check_silence(self):
         noise = random.Random(1)
@@ -665,16 +666,14 @@ class Trial:
         self.say(landed == 1 and bool(r) and answered(r) and same, "i killed once",
                  f"{landed} of 1 kills, {describe(r) if r else 'no reply'}, same text: {same} "
                  f"({edits} word edits of {total})")
-        r, landed = self.kill_during("whisper-1", 2)
-        self.say(landed == 2 and bool(r) and answered(r, WHISPER), "i killed twice, whisper-1",
-                 f"{landed} of 2 kills, {describe(r) if r else 'no reply'} (expected 200 from {WHISPER})")
-        r, landed = self.kill_during(COHERE, 2)
-        self.say(landed == 2 and bool(r) and r.status in (500, 503), "i killed twice, by name",
-                 f"{landed} of 2 kills, {describe(r) if r else 'no reply'} (expected 500 or 503)")
+        for name, model in (("i killed twice, whisper-1", "whisper-1"), ("i killed twice, by name", COHERE)):
+            r, landed = self.kill_during(model, 2)
+            self.say(landed == 2 and bool(r) and r.status == 500 and code_of(r) == "model_crashed", name,
+                     f"{landed} of 2 kills, {describe(r) if r else 'no reply'} (expected 500 model_crashed)")
 
     def check_memory(self):
         clip = self.clip(11)
-        self.post(clip, JSON_CLIENT, language="sv")
+        self.post(clip, JSON_CLIENT, model=WHISPER)
         self.post(clip, JSON_CLIENT, model=COHERE)
         loaded = {m["id"] for m in self.server.status()["models"]}
         out = subprocess.run(

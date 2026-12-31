@@ -56,8 +56,6 @@ pub struct Transcription {
     pub repetitions: Vec<RepetitionReport>,
     /// Seconds the request's chunks spent queued, summed.
     pub queue_wait_secs: f64,
-    /// Catalog id of the model that answered, when the engine knows it.
-    pub model: Option<&'static str>,
 }
 
 impl Transcription {
@@ -225,46 +223,90 @@ pub fn canonical_case(text: &str, terms: &[String]) -> String {
     }
     mixed.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
     let pairs: Vec<(&str, &str)> = mixed.into_iter().map(|t| (t, t)).collect();
-    scan_words(text, &pairs)
+    scan_words(text, 0..text.len(), &pairs, false)
 }
 
-/// Replaces whole words equal to a rule's `from`, ignoring case, with its `to`; longest `from` first.
+/// Replaces whole words equal to a rule's `from`, ignoring case, with its `to`; longest `from`
+/// first. A word glued into a compound such as a URL, an address or a path stays.
 pub fn replace_words(text: &str, rules: &[(String, String)]) -> String {
     if rules.is_empty() {
         return text.to_string();
     }
+    scan_words(text, 0..text.len(), &correction_pairs(rules), true)
+}
+
+fn correction_pairs(rules: &[(String, String)]) -> Vec<(&str, &str)> {
     let mut pairs: Vec<(&str, &str)> = rules
         .iter()
         .map(|(from, to)| (from.as_str(), to.as_str()))
         .collect();
     pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.chars().count()));
-    scan_words(text, &pairs)
+    pairs
 }
 
 /// Applies the rules to the text and the words of every segment.
 pub fn correct_segments(segments: &mut [Segment], rules: &[(String, String)]) {
+    if rules.is_empty() {
+        return;
+    }
+    let pairs = correction_pairs(rules);
     for seg in segments {
-        seg.text = replace_words(&seg.text, rules);
+        // A word lost its edge punctuation, so what it is glued to shows only in the text.
+        let mut from = 0;
         for w in &mut seg.words {
-            w.word = replace_words(&w.word, rules);
+            let token = w.word.trim();
+            let Some(at) = seg.text[from..].find(token) else {
+                w.word = replace_words(&w.word, rules);
+                continue;
+            };
+            let span = from + at..from + at + token.len();
+            from = span.end;
+            let lead = w.word.len() - w.word.trim_start().len();
+            let corrected = scan_words(&seg.text, span.clone(), &pairs, true);
+            w.word.replace_range(lead..lead + span.len(), &corrected);
         }
+        seg.text = replace_words(&seg.text, rules);
     }
 }
 
-/// One left-to-right pass: at each word start the first matching `from` is written as its `to`.
-fn scan_words(text: &str, pairs: &[(&str, &str)]) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut prev_alnum = false;
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
+/// True when a joiner next to `text[start..end]` makes it part of a longer token.
+fn is_glued(text: &str, start: usize, end: usize) -> bool {
+    fn joins(mut side: impl Iterator<Item = char>) -> bool {
+        match side.next() {
+            Some('@' | '/' | '\\' | '_') => true,
+            Some('-' | '.' | ':') => side.next().is_some_and(char::is_alphanumeric),
+            _ => false,
+        }
+    }
+    joins(text[..start].chars().rev()) || joins(text[end..].chars())
+}
+
+/// One left-to-right pass over `text[range]`: at each word start the first matching `from` is
+/// written as its `to`. The whole text decides where a word starts and ends.
+fn scan_words(
+    text: &str,
+    range: std::ops::Range<usize>,
+    pairs: &[(&str, &str)],
+    skip_glued: bool,
+) -> String {
+    let mut out = String::with_capacity(range.len());
+    let mut i = range.start;
+    let mut prev_alnum = text[..i]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric);
+    while i < range.end {
+        let rest = &text[i..range.end];
         let found = if prev_alnum {
             None
         } else {
             pairs.iter().find_map(|&(from, to)| {
                 let n = match_len(rest, from)?;
-                let after_ok = !rest[n..].chars().next().is_some_and(char::is_alphanumeric);
-                after_ok.then_some((n, to))
+                let after_ok = !text[i + n..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+                (after_ok && !(skip_glued && is_glued(text, i, i + n))).then_some((n, to))
             })
         };
         if let Some((n, to)) = found {
@@ -3095,7 +3137,7 @@ mod tests {
             ("The okpi's app, OKPI.", "The OKAPI's app, OKAPI."),
             ("OKPIs and xOKPI", "OKPIs and xOKPI"),
             ("OKPI2 2OKPI éOKPI OKPIé", "OKPI2 2OKPI éOKPI OKPIé"),
-            ("datagrid-view", "DataGrid-view"),
+            ("datagrid-view", "datagrid-view"),
             ("DATAGRID", "DataGrid"),
             ("okpi OKPI,okpi", "OKAPI OKAPI,OKAPI"),
             ("", ""),
@@ -3131,6 +3173,92 @@ mod tests {
             ]
         );
         correct_segments(&mut [], &r);
+    }
+
+    /// A segment as the engines build one: words are the text's tokens without edge punctuation.
+    fn tokenised(text: &str) -> Segment {
+        let words: Vec<(&str, f64, f64)> = text
+            .split_whitespace()
+            .map(strip_punct)
+            .filter(|w| !w.is_empty())
+            .map(|w| (w, 0.0, 1.0))
+            .collect();
+        worded(text, &words)
+    }
+
+    /// (what was heard, what comes out) under `okapi = "OKAPI"` and `CQ = "OKAPI"`.
+    const COMPOUNDS: &[(&str, &str)] = &[
+        ("Okapi", "OKAPI"),
+        ("okapi,", "OKAPI,"),
+        ("(okapi)", "(OKAPI)"),
+        ("okapi.", "OKAPI."),
+        ("okapi's", "OKAPI's"),
+        ("Okapi?", "OKAPI?"),
+        ("\u{ab} okapi \u{bb}", "\u{ab} OKAPI \u{bb}"),
+        ("okapi...", "OKAPI..."),
+        ("okapi: yes", "OKAPI: yes"),
+        ("okapi - fine", "OKAPI - fine"),
+        ("- okapi", "- OKAPI"),
+        ("-okapi", "-OKAPI"),
+        ("okapi-", "OKAPI-"),
+        ("okapi.org", "okapi.org"),
+        ("www.okapi.org", "www.okapi.org"),
+        ("https://okapi.org/x", "https://okapi.org/x"),
+        ("okapi-laravel", "okapi-laravel"),
+        ("my-okapi", "my-okapi"),
+        ("okapi_db", "okapi_db"),
+        ("db_okapi", "db_okapi"),
+        ("info@okapi.org", "info@okapi.org"),
+        ("@okapi", "@okapi"),
+        ("okapi@", "okapi@"),
+        ("/okapi", "/okapi"),
+        ("okapi/", "okapi/"),
+        ("\\okapi", "\\okapi"),
+        ("okapi\\", "okapi\\"),
+        ("_okapi_", "_okapi_"),
+        ("/opt/okapi/x", "/opt/okapi/x"),
+        ("okapili", "okapili"),
+        ("okapi:8080", "okapi:8080"),
+        ("8080:okapi", "8080:okapi"),
+        ("cq-test", "cq-test"),
+        ("@okapi and okapi", "@okapi and OKAPI"),
+        ("okapi okapi.org okapi", "OKAPI okapi.org OKAPI"),
+        ("see @okapi, then CQ.", "see @okapi, then OKAPI."),
+    ];
+
+    #[test]
+    fn corrections_leave_compound_tokens_alone_in_text_and_words() {
+        let r = rules(&[("okapi", "OKAPI"), ("CQ", "OKAPI")]);
+        for &(from, to) in COMPOUNDS {
+            assert_eq!(replace_words(from, &r), to, "{from:?}");
+            for lead in ["", " "] {
+                let mut segments = vec![tokenised(&format!("{lead}{from}"))];
+                correct_segments(&mut segments, &r);
+                assert_eq!(segments, [tokenised(&format!("{lead}{to}"))], "{from:?}");
+            }
+        }
+        // Words that the text does not hold are corrected on their own.
+        let mut odd = vec![worded(" nothing here", &[(" okapi", 0.0, 1.0)])];
+        correct_segments(&mut odd, &r);
+        assert_eq!(odd, [worded(" nothing here", &[(" OKAPI", 0.0, 1.0)])]);
+        assert_eq!(
+            replace_words(&"okapi-x okapi ".repeat(50_000), &r),
+            "okapi-x OKAPI ".repeat(50_000)
+        );
+        let mut long = vec![tokenised(&" @okapi okapi".repeat(20_000))];
+        correct_segments(&mut long, &r);
+        assert_eq!(long, [tokenised(&" @okapi OKAPI".repeat(20_000))]);
+    }
+
+    #[test]
+    fn canonical_case_still_reaches_into_compounds() {
+        assert_eq!(
+            canonical_case(
+                "okapi.org @okapi my-okapi /okapi okapi_db",
+                &strs(&["OKAPI"])
+            ),
+            "OKAPI.org @OKAPI my-OKAPI /OKAPI OKAPI_db"
+        );
     }
 
     #[test]

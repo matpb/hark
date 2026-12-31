@@ -12,12 +12,10 @@ use super::{
     parse_x_diarize, plain, read_form, refuse_embeddings, render_speakers, speaker_error,
     validate_fields_for, validate_granularities,
 };
-use crate::engine::EngineError;
 use crate::format;
 use crate::jobs::{
     self, JobError, JobOptions, Removed, Source, Status, StoredResult, new_job_id, valid_job_id,
 };
-use crate::models::supports_language;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
@@ -228,36 +226,14 @@ async fn job_options(
         .vocabulary
         .resolve(req.vocabulary.as_deref())
         .map_err(ApiError::from)?;
-    let model_error = |e| ApiError::model(e, "model");
-    let asked = state.registry.resolve(&req.model).map_err(model_error)?;
-    let named = asked.id == req.model;
-    let language = req.opts.language.as_deref();
-    if named
-        && let Some(l) = language
-        && !supports_language(asked, l)
-    {
-        let e = EngineError::UnsupportedLanguage {
-            model: asked.id,
-            language: l.to_string(),
-        };
-        return Err(engine_error(e, id));
-    }
-    // The engine of a job is settled here, for all its chunks. Asking may wait for the GPU.
-    let settled = !named && {
-        let (engine, id, model) = (state.engine.clone(), id.to_string(), asked.id);
-        let language = req.opts.language.clone();
-        tokio::task::spawn_blocking(move || {
-            engine.alias_fallback(&id, model, language.as_deref(), true)
-        })
-        .await
-        .map_err(internal)?
-    };
-    let (entry, _) = if settled {
-        state.registry.fallback()
-    } else {
-        state.registry.resolve_installed(&req.model)
-    }
-    .map_err(model_error)?;
+    let (entry, _) = state
+        .registry
+        .resolve_installed(&req.model)
+        .map_err(|e| ApiError::model(e, "model"))?;
+    state
+        .engine
+        .check_language(id, entry.id, req.opts.language.as_deref())
+        .map_err(|e| engine_error(e, id))?;
     Ok(JobOptions {
         model: entry.id.to_string(),
         language: req.opts.language.clone(),

@@ -920,6 +920,8 @@ mod tests {
                 .map(|i| format!("w{i} = \"v\"\n"))
                 .collect::<String>()
         };
+        let c = load("okapi = \"OKAPI\"\nCQ = \"OKAPI\"").unwrap();
+        assert_eq!(c.corrections["okapi"], "OKAPI");
         assert_eq!(load(&many(200)).unwrap().corrections.len(), 200);
         refused(&many(201), "[corrections] has 201 entries; at most 200");
 
