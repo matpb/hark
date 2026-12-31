@@ -609,6 +609,9 @@ class Trial:
     def cohere_running(self):
         return any(r["status"] == "running" and r["model"] == COHERE for r in self.server.status()["running"])
 
+    def helper_ready(self):
+        return self.server.status()["default_model_state"]["state"] == "ready"
+
     def kill_helper(self, already):
         """SIGKILLs the helpers of our hark that were not killed before; True if there was one."""
         pids = [p for p in children(self.server.process.pid, self.server.helper) if p not in already]
@@ -620,9 +623,9 @@ class Trial:
             already.add(pid)
         return bool(pids)
 
-    def kill_during(self, model, kills):
-        """A 10 minute request whose helper is killed `kills` times: once inside a run, then each
-        replacement as soon as it appears. Returns the reply (or None) and the kills that landed."""
+    def kill_during(self, model, kills, loading=False):
+        """A 10 minute request whose helper is killed `kills` times inside a run; with `loading` each
+        replacement dies as soon as it appears. Returns the reply (or None) and the kills that landed."""
         reply, landed = None, 0
         for _ in range(3):
             # The helper is up before the request, so that the first kill hits a run and not a load.
@@ -639,8 +642,14 @@ class Trial:
             thread = threading.Thread(target=send, daemon=True)
             thread.start()
             while thread.is_alive() and landed < kills:
-                if landed:
+                if landed and loading:
                     landed += self.kill_helper(already)
+                elif landed:
+                    if self.helper_ready():
+                        time.sleep(0.1)
+                        # Asked again: the first answer can still be about the child just killed.
+                        if self.helper_ready() and self.kill_helper(already):
+                            landed += wait_for(lambda: self.kill_log_count() > logged + landed, 0.5)
                 elif self.cohere_running():
                     time.sleep(0.1)
                     if self.kill_helper(already):
@@ -670,6 +679,10 @@ class Trial:
             r, landed = self.kill_during(model, 2)
             self.say(landed == 2 and bool(r) and r.status == 500 and code_of(r) == "model_crashed", name,
                      f"{landed} of 2 kills, {describe(r) if r else 'no reply'} (expected 500 model_crashed)")
+        r, landed = self.kill_during("whisper-1", 2, loading=True)
+        self.say(landed == 2 and bool(r) and r.status == 503 and code_of(r) == "model_unavailable",
+                 "i killed, then again while loading",
+                 f"{landed} of 2 kills, {describe(r) if r else 'no reply'} (expected 503 model_unavailable)")
 
     def check_memory(self):
         clip = self.clip(11)
