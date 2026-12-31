@@ -164,7 +164,7 @@ for missing in cargo cmake glslc; do
     if [[ "$tool" != "$missing" ]]; then ln -s "$BUILD_STUBS/$tool" "$bin/$tool"; fi
   done
   if PATH="$bin" "$BASH_BIN" "$SCRIPT" > "$SANDBOX/out.log" 2>&1; then fail "succeeded without $missing"; fi
-  grep -qx "missing required tool: $missing (see README requirements)" "$SANDBOX/out.log" || fail "no message about $missing"
+  grep -qx "missing required tool: $missing (see docs/install.md)" "$SANDBOX/out.log" || fail "no message about $missing"
   [[ ! -e "$SANDBOX/cargo.log" && ! -e "$H" ]] || fail "built or installed without $missing"
 done
 

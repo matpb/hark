@@ -57,6 +57,8 @@ VULKAN_SDK_VERSION="1.4.363.0"
 VULKAN_SDK_URL="https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/linux/vulkansdk-linux-x86_64-$VULKAN_SDK_VERSION.tar.xz"
 VULKAN_SDK_SHA256="197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43"
 SMOKE_IMAGE="ubuntu:22.04"
+# The x86-64 baseline of scripts/build-windows.sh; without GGML_NATIVE=OFF ggml compiles for the build machine's CPU.
+LINUX_GGML_ENV=(GGML_NATIVE=OFF GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON GGML_BMI2=ON)
 
 SIGN_IDENTITY="${HARK_RELEASE_SIGN_IDENTITY:-}"
 NOTARY_PROFILE="${HARK_RELEASE_NOTARY_PROFILE:-}"
@@ -78,6 +80,8 @@ if [[ -z "$KP" && -n "${HARK_RELEASE_ENV_FILE:-}" ]]; then
   KP="${KP%\"}"; KP="${KP#\"}"; KP="${KP%\'}"; KP="${KP#\'}"
 fi
 [[ -n "$KP" ]] || die "set HARK_RELEASE_KEYCHAIN_PASSWORD or HARK_RELEASE_ENV_FILE (a dotenv with KEYCHAIN_PASSWORD=)"
+# Set by the functions of release-helper.sh.
+helper_linux_out="" helper_macos_out="" helper_windows_out="" helper_license_hits=""
 source "$root/scripts/release-helper.sh"
 cleanup_mac() {
   if [[ -n "$caffeinate_pid" ]]; then ssh -o BatchMode=yes "$MAC_HOST" "kill $caffeinate_pid" >/dev/null 2>&1 || true; fi
@@ -121,7 +125,6 @@ helper_preflight "$([[ $dry == 1 && "${HARK_RELEASE_ALLOW_DIRTY:-}" == 1 ]] && e
 
 src_ref="$commit"
 if (( snapshot )); then src_ref="$(git stash create)"; fi
-short="${commit:0:7}"
 
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$MAC_HOST" true 2>/dev/null || die "$MAC_HOST is unreachable"
 win_ok=1
@@ -149,6 +152,9 @@ stage_dir() {
   done
   [[ -f LICENSE && -f THIRD_PARTY_LICENSES.md ]] || die "LICENSE and THIRD_PARTY_LICENSES.md must exist and ship in every archive"
   cp LICENSE THIRD_PARTY_LICENSES.md "$d/"
+  # The README links into docs/, so all of it ships.
+  mkdir -p "$d/docs"
+  cp docs/*.md "$d/docs/" || die "docs/*.md must exist and ship in every archive"
   echo "$d"
 }
 
@@ -170,8 +176,33 @@ check_glslc() {
   echo "$label: glslc gate ok (bfloat16, coopmat2, coopmat, integer-dot defines present)"
 }
 
-summary=()
-sums=()
+# Fails when the binary holds instructions beyond the baseline (AVX-VNNI, AVX-512): $1 = binary.
+check_cpu_baseline() {
+  local bin="$1" counts total vnni zmm
+  counts="$(objdump -d --no-show-raw-insn "$bin" \
+    | awk '/^ *[0-9a-f]+:\t/ { n++ } /vpdpbusd|vpdpwssd/ { v++ } /%zmm/ { z++ } END { print n+0, v+0, z+0 }')" \
+    || die "cpu baseline: cannot disassemble $bin"
+  read -r total vnni zmm <<<"$counts"
+  (( total > 0 )) || die "cpu baseline: no instructions disassembled from $bin"
+  (( vnni == 0 && zmm == 0 )) \
+    || die "cpu baseline: $bin has $vnni vpdpbusd/vpdpwssd instructions and $zmm using zmm registers; it must run on a CPU with AVX2 only"
+  echo "cpu baseline gate ok: $total instructions, no vpdpbusd, vpdpwssd or zmm"
+}
+
+# Fails when the Mac binary holds i8mm or bf16 instructions, which an M1 does not have: $1 = binary path on $MAC_HOST.
+check_cpu_baseline_macos() {
+  local bin="$1" out total="" bad=""
+  out="$(ssh "$MAC_HOST" "bash -s -- $(printf '%q' "$bin")" <<'GATE'
+set -u -o pipefail
+otool -tv "$1" | awk -F'\t' '/^[0-9a-f]+\t/ { n++; if ($2 ~ /^(smmla|ummla|usdot|bfmmla|bfdot)(\.|$)/) bad++ } END { print "GATE", n+0, bad+0 }'
+GATE
+)" || die "cpu baseline: cannot disassemble $bin on $MAC_HOST"
+  read -r _ total bad <<<"$(grep '^GATE ' <<<"$out")"
+  [[ "$total" =~ ^[1-9][0-9]*$ && "$bad" =~ ^[0-9]+$ ]] || die "cpu baseline: no instructions disassembled from $bin on $MAC_HOST"
+  (( bad == 0 )) \
+    || die "cpu baseline: $bin has $bad smmla/ummla/usdot/bfmmla/bfdot instructions; it must run on an Apple M1"
+  echo "cpu baseline gate ok: $total instructions, no smmla, ummla, usdot, bfmmla or bfdot"
+}
 
 # ---- Linux: container with an older glibc
 build_linux() {
@@ -194,30 +225,36 @@ RUN curl -fsSL -o /tmp/sdk.tar.xz $VULKAN_SDK_URL \\
     && cp -r /tmp/sdkx/bin /tmp/sdkx/include /opt/vksdk/ && rm -rf /tmp/sdk.tar.xz /tmp/sdkx && glslc --version
 RUN CARGO_HOME=/opt/cargo curl -fsSL https://sh.rustup.rs | CARGO_HOME=/opt/cargo sh -s -- -y --profile minimal --default-toolchain stable
 EOF
-  local img="hark-release-linux:$(sha256sum "$cache/Containerfile" | cut -c1-12)"
+  local img
+  img="hark-release-linux:$(sha256sum "$cache/Containerfile" | cut -c1-12)"
   podman image exists "$img" || podman build -q -t "$img" -f "$cache/Containerfile" "$cache" >/dev/null
-  # The cached target must not keep a whisper-rs-sys built with another toolchain image.
-  if [[ "$(cat "$cache/target/.image" 2>/dev/null)" != "$img" ]]; then
+  # The cached target must not keep a whisper-rs-sys built with another toolchain image or other GGML flags;
+  # its build script does not watch the GGML_ environment, so cargo would reuse it.
+  local stamp="$img ${LINUX_GGML_ENV[*]}"
+  if [[ "$(cat "$cache/target/.image" 2>/dev/null)" != "$stamp" ]]; then
     rm -rf "$cache"/target/release/build/whisper-rs-sys-* "$cache"/target/release/.fingerprint/whisper-rs-sys-*
-    echo "$img" > "$cache/target/.image"
+    echo "$stamp" > "$cache/target/.image"
   fi
   # rsync by checksum without times keeps unchanged files' mtimes, so cargo reuses the cached build.
   local tmp; tmp="$(mktemp -d "$work/linux-src.XXXXXX")"
   git archive "$src_ref" | tar -x -C "$tmp"
   rsync -rc --delete "$tmp/" "$cache/src/"
   rm -rf "$tmp"
-  podman run --rm --security-opt label=disable \
+  local ggml=() flag
+  for flag in "${LINUX_GGML_ENV[@]}"; do ggml+=(-e "$flag"); done
+  podman run --rm --security-opt label=disable "${ggml[@]}" \
     -v "$cache/src:/src:ro" -v "$cache/cargo:/cache/cargo" -v "$cache/target:/cache/target" \
     -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/target -w /src \
     "$img" cargo build --release --features vulkan --locked
   check_glslc "linux" "$cache/target/release/build"
   cp "$cache/target/release/hark" "$work/hark-linux"
+  check_cpu_baseline "$work/hark-linux"
   glibc_max="$(objdump -T "$work/hark-linux" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)"
   glibcxx_max="$(objdump -T "$work/hark-linux" | grep -o 'GLIBCXX_[0-9.]*' | sed 's/GLIBCXX_//' | sort -V | tail -1)"
   echo "linux binary needs glibc >= $glibc_max, GLIBCXX ${glibcxx_max:-none}"
   echo "linux NEEDED: $(readelf -d "$work/hark-linux" | grep -o 'Shared library: \[[^]]*\]' | sed 's/Shared library: //' | tr '\n' ' ')"
   local d; d="$(stage_dir x86_64-linux "$work/hark-linux:hark" scripts/install.sh:scripts/install.sh \
-    scripts/hark.service:scripts/hark.service scripts/config.example.toml:scripts/config.example.toml README.md:README.md docs/diarization.md:docs/diarization.md)"
+    scripts/hark.service:scripts/hark.service scripts/config.example.toml:scripts/config.example.toml README.md:README.md)"
   helper_stage "$d" "$helper_linux_out" linux
   chmod 755 "$d/hark" "$d/scripts/install.sh"
   tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="$commit_time" -C "$work" \
@@ -289,7 +326,7 @@ GK
     || die "Gatekeeper check failed (hark accepted=$gk_accept tampered-rejected=$gk_tamper; speaker-helper accepted=$gkh_accept tampered-rejected=$gkh_tamper)"
 }
 
-# D50 on the Mac: no lm:: or flashlight symbol in the helper or its dylibs (nm piped to c++filt).
+# Licence gate on the Mac: the shipped helper and its dylibs hold no lm:: or flashlight symbol (nm piped to c++filt).
 gate_helper_macos() {
   local out n hits
   out="$(ssh "$MAC_HOST" 'bash -s' <<'GATE'
@@ -317,7 +354,20 @@ build_macos() {
   [[ "$caffeinate_pid" =~ ^[0-9]+$ ]] || { caffeinate_pid=""; die "could not start caffeinate on $MAC_HOST"; }
   # target/ is kept between runs so cargo can reuse earlier compiles; everything else is replaced.
   git archive "$src_ref" | ssh "$MAC_HOST" 'mkdir -p ~/hark-release && cd ~/hark-release && find . -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + && tar -x -C ~/hark-release'
-  ssh "$MAC_HOST" 'bash -lc "cd ~/hark-release && cargo build --release --features metal --locked"'
+  # GGML_NATIVE=OFF keeps ggml on the compiler's arm64 baseline (M1) instead of this Mac's own CPU; the stamp drops a
+  # whisper-rs-sys cached from a native build, which cargo would otherwise reuse.
+  ssh "$MAC_HOST" 'bash -ls' <<'BUILD'
+set -eu
+cd ~/hark-release
+export GGML_NATIVE=OFF
+if [ "$(cat target/.ggml 2>/dev/null)" != "GGML_NATIVE=$GGML_NATIVE" ]; then
+  rm -rf target/release/build/whisper-rs-sys-* target/release/.fingerprint/whisper-rs-sys-*
+  mkdir -p target
+  echo "GGML_NATIVE=$GGML_NATIVE" > target/.ggml
+fi
+cargo build --release --features metal --locked < /dev/null
+BUILD
+  check_cpu_baseline_macos hark-release/target/release/hark
   build_helper_macos_remote
   gate_helper_macos
   sign_macos
@@ -328,7 +378,7 @@ build_macos() {
   [[ -n "$macos_min" ]] || die "could not read the macOS minimum from the binary"
   echo "macos binary minos $macos_min"
   local d; d="$(stage_dir aarch64-macos "$work/hark-macos:hark" scripts/install-macos.sh:scripts/install-macos.sh \
-    scripts/macos/com.matpb.hark.plist:scripts/macos/com.matpb.hark.plist scripts/config.example.toml:scripts/config.example.toml README.md:README.md docs/diarization.md:docs/diarization.md)"
+    scripts/macos/com.matpb.hark.plist:scripts/macos/com.matpb.hark.plist scripts/config.example.toml:scripts/config.example.toml README.md:README.md)"
   helper_stage "$d" "$helper_macos_out" macos
   chmod 755 "$d/hark" "$d/scripts/install-macos.sh"
   tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="$commit_time" -C "$work" \
@@ -345,7 +395,7 @@ build_windows() {
   check_glslc "windows" "$root/target/x86_64-pc-windows-msvc/release/build"
   [[ "$(git rev-parse HEAD)" == "$commit" ]] || die "HEAD moved during the build"
   local d; d="$(stage_dir x86_64-windows "$exe:hark.exe" scripts/install-windows.ps1:scripts/install-windows.ps1 \
-    scripts/config.example.toml:scripts/config.example.toml README.md:README.md docs/diarization.md:docs/diarization.md)"
+    scripts/config.example.toml:scripts/config.example.toml README.md:README.md)"
   helper_stage "$d" "$helper_windows_out" windows
   (cd "$work" && TZ=UTC zip -qr -X "$dist/hark-x86_64-windows.zip" "$(basename "$d")")
 }
@@ -532,13 +582,13 @@ Every archive also holds \`speaker-helper/\`: speaker-helper $HELPER_TAG, the op
 
 ## Requirements
 
-- Linux: x86_64, glibc $glibc_max or newer, libstdc++ with GLIBCXX $glibcxx_max or newer, the Vulkan loader (\`libvulkan1\`) and a Vulkan driver (or set \`engine.device = "cpu"\`), \`ffmpeg\` on the PATH, systemd, \`curl\` and \`python3\` for the installer.
-- macOS: $macos_min or newer on Apple Silicon (Metal), \`ffmpeg\` on the PATH.
+- Linux: x86_64 with a CPU that has AVX2, glibc $glibc_max or newer, libstdc++ with GLIBCXX $glibcxx_max or newer, the Vulkan loader (\`libvulkan1\`) and a Vulkan driver (or set \`engine.device = "cpu"\`), \`ffmpeg\` on the PATH, systemd.
+- macOS: $macos_min or newer on Apple Silicon (Metal), \`ffmpeg\` on the PATH or in \`/opt/homebrew/bin\`, \`/usr/local/bin\` or \`/opt/local/bin\`.
 - Windows: 10 or 11 x86_64 with a CPU that has AVX2, \`vulkan-1.dll\` from the GPU driver, \`ffmpeg\` on the PATH.
 
 ## Install
 
-Every archive holds the binary, the installer, \`scripts/config.example.toml\`, the README, \`LICENSE\` and \`THIRD_PARTY_LICENSES.md\`. The installer downloads the default model (large-v3-turbo, about 1.6 GB) and the VAD model; pass \`--no-models\` (\`-NoModels\` on Windows) to skip that.
+Every archive holds the binary, the installer, \`scripts/config.example.toml\`, the README, \`docs/\`, \`LICENSE\` and \`THIRD_PARTY_LICENSES.md\`. The installer downloads the default model (large-v3-turbo, about 1.6 GB) and the VAD model; pass \`--no-models\` (\`-NoModels\` on Windows) to skip that.
 
 - Linux: \`tar -xzf hark-x86_64-linux.tar.gz && cd hark-x86_64-linux && scripts/install.sh\` (per-user systemd service, runs \`hark doctor\`).
 - macOS: \`tar -xzf hark-aarch64-macos.tar.gz && cd hark-aarch64-macos && scripts/install-macos.sh\` (per-user LaunchAgent).
@@ -575,7 +625,7 @@ echo "macos:   minos $macos_min"
 echo "smoke:   linux=$smoke_linux macos=$smoke_macos windows=$smoke_windows"
 echo "macos signing: notarization=Accepted gatekeeper_quarantined_copy=$gk_accept tampered_copy_rejected=$gk_tamper"
 echo "speaker-helper: $HELPER_TAG, gatekeeper_quarantined_copy=$gkh_accept tampered_copy_rejected=$gkh_tamper"
-echo "licence gate (D50, lm:: or flashlight symbols / binaries checked): $helper_license_hits"
+echo "licence gate (no lm:: or flashlight symbol may ship; symbols / binaries checked): $helper_license_hits"
 echo "linux needs: $linux_needs"
 echo "notes:   $notes"
 

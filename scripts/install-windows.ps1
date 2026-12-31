@@ -12,6 +12,9 @@ if (-not $Binary) {
 if (-not (Test-Path $Binary)) {
     throw "no binary at $Binary; build with: cargo build --release --features vulkan"
 }
+if (-not (Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue)) {
+    Write-Warning "ffmpeg is not on PATH; hark needs it to decode anything but plain WAV. Install it with: winget install Gyan.FFmpeg"
+}
 $binDir = Join-Path $env:LOCALAPPDATA "hark\bin"
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $exe = Join-Path $binDir "hark.exe"
@@ -60,20 +63,30 @@ Write-Host "scheduled task hark registered and started for $user"
 Write-Host "logs: $log"
 
 if (-not $NoModels) {
-    $health = "http://127.0.0.1:8797/health"
-    Write-Host "waiting for $health"
+    # "hark status" reads the address and key from the config and succeeds only when the daemon answers; one call is cut off after 5 s.
+    Write-Host "waiting for hark to answer"
     $healthy = $false
+    $lastError = ""
     $end = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $end) {
-        try {
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Uri $health | Out-Null
-            $healthy = $true
-            break
-        } catch {
-            Start-Sleep -Milliseconds 500
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe
+        $psi.Arguments = "status"
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $status = [System.Diagnostics.Process]::Start($psi)
+        if ($status.WaitForExit(5000)) {
+            if ($status.ExitCode -eq 0) { $healthy = $true; break }
+            $text = $status.StandardError.ReadToEnd().Trim()
+            if ($text) { $lastError = ": $text" }
+        } else {
+            $status.Kill()
         }
+        Start-Sleep -Milliseconds 500
     }
-    if (-not $healthy) { throw "hark did not answer within 60 s; see $log" }
+    if (-not $healthy) { throw "hark did not answer within 60 s$lastError; see $log" }
     Write-Host "downloading the default and VAD models (large-v3-turbo is about 1.6 GB)"
     & $exe models pull --defaults
     if ($LASTEXITCODE -ne 0) {

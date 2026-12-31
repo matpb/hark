@@ -94,8 +94,7 @@ start_server() {
 }
 
 wait_health() {
-  local i
-  for i in $(seq 1 180); do
+  for _ in $(seq 1 180); do
     curl -fsS "$URL/health" >/dev/null 2>&1 && return 0
     if [[ -n "$SERVER_PID" ]] && ! kill -0 "$SERVER_PID" 2>/dev/null; then fail "server exited early"; fi
     sleep 0.5

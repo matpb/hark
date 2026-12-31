@@ -7,11 +7,11 @@ WORK="$(mktemp -d -t hark-test.XXXXXX)"
 LOG="$WORK/serve.log"
 CONFIG="$WORK/config.toml"
 SERVER_PID=""
-LIVE_URL="http://127.0.0.1:8797"
+LIVE_URL="${HARK_URL:-http://127.0.0.1:8797}"
 LIVE_BIN="$HOME/.local/bin/hark"
 RELOAD_MODELS=()
 
-# True only when 8797 answers with hark's /health shape and the user unit is active; nothing is sent to other listeners.
+# True only when LIVE_URL answers with hark's /health shape and the user unit is active; nothing is sent to other listeners.
 live_hark() {
   local body
   [[ -x "$LIVE_BIN" ]] || return 1
@@ -44,10 +44,15 @@ trap cleanup EXIT
 
 # The installed service is left alone; HARK_TEST_FREE_LIVE=1 unloads its models (~2.6 GiB of VRAM) for the run, then reloads them.
 if [[ "${HARK_TEST_FREE_LIVE:-}" == 1 ]] && live_hark; then
-  mapfile -t RELOAD_MODELS < <("$LIVE_BIN" status 2>/dev/null | python3 -I -c 'import json,sys
+  # The status route is read directly: `hark status` prints text, not JSON.
+  if status="$(curl -fsS --max-time 10 "$LIVE_URL/hark/v1/status")"; then
+    mapfile -t RELOAD_MODELS < <(python3 -I -c 'import json,sys
 d = json.load(sys.stdin)
 for m in sorted(d.get("models", []), key=lambda m: bool(m.get("active"))):
-    print(m["id"])' 2>/dev/null || true)
+    print(m["id"])' <<<"$status")
+  else
+    echo "warning: cannot read $LIVE_URL/hark/v1/status; no model is unloaded from the installed service" >&2
+  fi
   for id in "${RELOAD_MODELS[@]}"; do
     timeout 30 "$LIVE_BIN" models unload "$id" >/dev/null \
       || echo "warning: unloading $id from the installed service failed or timed out; continuing" >&2
@@ -61,14 +66,28 @@ cargo clippy --all-targets --features vulkan -- -D warnings
 cargo clippy --all-targets -- -D warnings
 echo "== unit tests"
 cargo test --features vulkan
-echo "== diarization sessions, files and jobs against the fake speaker-helper"
-cargo test --features vulkan --test diarize_sessions --test diarize_transcribe --test diarize_jobs
-echo "== install script: root guard, upgrade, rollback"
+echo "== asr-helper tests"
+# The tests run a fake engine, but the build compiles transcribe.cpp from source.
+if [[ "$(uname -s)" == Linux ]] && command -v cmake >/dev/null && command -v c++ >/dev/null; then
+  cargo test --manifest-path asr-helper/Cargo.toml
+else
+  echo "skipped: the asr-helper tests need Linux, cmake and a C++ compiler"
+fi
+echo "== install scripts: root guard, upgrade, rollback"
 scripts/test-install.sh
+scripts/test-install-asr-helper.sh
+echo "== quality scoring tests"
+python3 -I scripts/test_quality.py
 echo "== model-backed tests"
-HARK_MODEL_TESTS=1 cargo test --release --features vulkan --lib --test model_backed -- --include-ignored
+cargo test --release --features vulkan --lib --test model_backed -- --include-ignored
 echo "== failure tests (OOM fallback and return, bad audio, bind, Origin, Host, roots, key), model management, hardening"
-HARK_MODEL_TESTS=1 cargo test --release --features vulkan --test failure --test models_admin --test hardening -- --test-threads=1
+cargo test --release --features vulkan --test failure --test models_admin --test hardening --test cli -- --include-ignored --test-threads=1
+echo "== diarization with the real speaker-helper"
+if [[ "${HARK_DIAR_TESTS:-}" == 1 ]]; then
+  cargo test --release --features vulkan --test diarize_live -- --include-ignored
+else
+  echo "skipped: set HARK_DIAR_TESTS=1, HARK_SPEAKER_HELPER, HARK_DIAR_MODEL, HARK_EMBED_MODEL and HARK_DIAR_WAV"
+fi
 
 echo "== server + SDK compat"
 if (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then

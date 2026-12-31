@@ -27,7 +27,7 @@ cd "$(dirname "$0")/.."
 require() {
   local tool
   for tool in "$@"; do
-    command -v "$tool" >/dev/null || { echo "missing required tool: $tool (see README requirements)" >&2; exit 1; }
+    command -v "$tool" >/dev/null || { echo "missing required tool: $tool (see docs/install.md)" >&2; exit 1; }
   done
 }
 

@@ -121,12 +121,12 @@ batch_loop() {
 }
 
 job_loop() {
-  local id st n code JOBBODY="$WORK/jobbody.$BASHPID"
+  local id st code JOBBODY="$WORK/jobbody.$BASHPID"
   while [[ $(now) -lt $((DEADLINE - 120)) ]]; do
     id="$(curl -sS -F "file=@$MEDIA/long.wav" -F model=whisper-1 -F language=en "$URL/hark/v1/jobs" 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])' 2>/dev/null || true)"
     if [[ ! "$id" =~ ^job_ ]]; then record job "fail: submit"; sleep 30; continue; fi
     st=""
-    for n in $(seq 1 1200); do
+    for _ in $(seq 1 1200); do
       st="$(curl -sS "$URL/hark/v1/jobs/$id" 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["status"])' 2>/dev/null || true)"
       [[ "$st" == succeeded || "$st" == failed || "$st" == cancelled ]] && break
       sleep 1

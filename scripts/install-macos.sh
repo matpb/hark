@@ -33,8 +33,10 @@ BIN_DIR="$HOME/.local/bin"
 AGENT_DIR="$HOME/Library/LaunchAgents"
 PLIST="$AGENT_DIR/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
+HEALTH_SECS="${HARK_INSTALL_HEALTH_SECS:-60}"
 
 [[ -x "$SRC_BIN" ]] || { echo "no binary at $SRC_BIN; build with: cargo build --release --features metal" >&2; exit 1; }
+command -v ffmpeg >/dev/null || echo "warning: ffmpeg is not on PATH; hark needs it to decode anything but plain WAV. Install it with: brew install ffmpeg" >&2
 
 mkdir -p "$BIN_DIR" "$AGENT_DIR" "$HOME/Library/Logs"
 tmp="$BIN_DIR/.hark.new.$$"
@@ -76,16 +78,19 @@ launchctl bootstrap "$DOMAIN" "$PLIST"
 echo "loaded $DOMAIN/$LABEL; log: $HOME/Library/Logs/hark.log"
 
 if (( PULL_MODELS )); then
-  # A non-default listen address in a config at the default path is not read here; the wait covers the default.
-  LISTEN="127.0.0.1:8797"
-  echo "waiting for http://$LISTEN/health"
+  # `status` reads the address and key from the config and succeeds only when the daemon answers.
+  echo "waiting for hark to answer"
   healthy=0
-  for _ in $(seq 1 120); do
-    if curl -fsS --max-time 3 "http://$LISTEN/health" >/dev/null 2>&1; then healthy=1; break; fi
+  last_error=""
+  end=$((SECONDS + HEALTH_SECS))
+  while (( SECONDS < end )); do
+    # macOS has no timeout(1); perl's alarm ends a status call that gets no answer.
+    if out="$(perl -e 'alarm 5; exec @ARGV or exit 127' "$BIN_DIR/hark" status 2>&1)"; then healthy=1; break; fi
+    if [[ -n "$out" ]]; then last_error="$out"; fi
     sleep 0.5
   done
   if (( ! healthy )); then
-    echo "hark did not answer within 60 s; see $HOME/Library/Logs/hark.log" >&2
+    echo "hark did not answer within ${HEALTH_SECS} s${last_error:+: $last_error}; see $HOME/Library/Logs/hark.log" >&2
     exit 1
   fi
   echo "downloading the default and VAD models (large-v3-turbo is about 1.6 GB)"

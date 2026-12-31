@@ -1,5 +1,8 @@
+# shellcheck shell=bash
 # Sourced by scripts/release.sh: builds, gates and stages the speaker-helper that ships inside every hark archive.
 # Needs from the caller: root, work, dry, die, log, VULKAN_SDK_URL, VULKAN_SDK_SHA256, VULKAN_SDK_VERSION, HELPER_TAG, HELPER_DIR.
+# root and work come from the caller, and the helper_*_out results are read there.
+# shellcheck disable=SC2154,SC2034
 
 HELPER_IMAGE_BASE="ubuntu:22.04"
 HELPER_CMAKE_VERSION="3.31.6"
@@ -72,12 +75,12 @@ helper_stage() {
   done < <(helper_notice_files)
 }
 
-# Prints and enforces the D50 count: $1 = label, $2 = binaries checked, $3 = lm:: or flashlight symbols found.
+# Licence gate: no lm:: or flashlight symbol may ship. Prints and enforces the count: $1 = label, $2 = binaries checked, $3 = symbols found.
 helper_gate_report() {
   local label="$1" files="$2" hits="$3"
-  echo "D50 $label: $files binaries checked, $hits lm::/flashlight symbols"
+  echo "licence gate $label: $files binaries checked, $hits lm::/flashlight symbols"
   helper_license_hits="$helper_license_hits$label=$hits/$files;"
-  (( hits == 0 )) || die "$label helper: $hits symbols match lm:: or flashlight (D50)"
+  (( hits == 0 )) || die "$label helper: $hits symbols match lm:: or flashlight, and none may ship"
 }
 
 helper_gate_linux() {
@@ -144,7 +147,8 @@ RUN curl -fsSL -o /tmp/sdk.tar.xz $VULKAN_SDK_URL \\
     && rm -rf /tmp/sdk.tar.xz /tmp/sdkx && glslc --version
 RUN CARGO_HOME=/opt/cargo curl -fsSL https://sh.rustup.rs | CARGO_HOME=/opt/cargo sh -s -- -y --profile minimal --default-toolchain $HELPER_RUST_VERSION
 EOF
-  local img="hark-helper-linux:$(sha256sum "$cache/Containerfile" | cut -c1-12)"
+  local img
+  img="hark-helper-linux:$(sha256sum "$cache/Containerfile" | cut -c1-12)"
   podman image exists "$img" || podman build -q -t "$img" -f "$cache/Containerfile" "$cache" >/dev/null
   helper_copy_src "$work/helper-src"
   # SentencePiece is a static archive built once per cache by the NeMo-Speech.cpp script; the sources it clones are cached with it.

@@ -10,6 +10,8 @@ Restart=on-failure
 RestartSec=2
 TimeoutStartSec=120
 TimeoutStopSec=60
+# SIGTERM goes to hark only, so a stop does not end a running ffmpeg or helper and fail its job.
+KillMode=mixed
 NoNewPrivileges=yes
 # PrivateTmp hides /tmp from jobs.path_roots; keep media outside /tmp (hark doctor warns).
 PrivateTmp=yes

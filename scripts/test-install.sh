@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs scripts/install.sh and install-macos.sh against a fake HOME with stub systemctl, curl, launchctl and hark: root guard, upgrade, rollback and the speaker-helper copy.
+# Runs scripts/install.sh and install-macos.sh against a fake HOME with stub systemctl, launchctl, ffmpeg and hark: root guard, upgrade, rollback, health wait and the speaker-helper copy.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
@@ -13,20 +13,37 @@ cat > "$STUBS/systemctl" <<'STUB'
 echo "$*" >> "$SANDBOX/systemctl.log"
 case "$*" in
   *is-active*) echo active ;;
+  "--user restart hark.service")
+    # Type=notify: restart exits 1 when the new binary dies before READY.
+    [[ -e "$SANDBOX/restart_fails" && "$(cat "$HOME/.local/bin/hark")" == *"# new"* ]] && exit 1 ;;
 esac
 exit 0
 STUB
-cat > "$STUBS/curl" <<'STUB'
+# The installers ask the installed hark, not curl or python3; a call to either is recorded.
+for tool in curl python3; do
+  cat > "$STUBS/$tool" <<'STUB'
 #!/usr/bin/env bash
-[[ -e "$SANDBOX/unhealthy" && ! -e "$SANDBOX/healed" ]] && exit 22
-[[ -e "$SANDBOX/unhealthy_for_new" && "$(cat "$HOME/.local/bin/hark")" == *new* ]] && exit 22
-echo '{"status":"ok","version":"0"}'
+echo "$0 $*" >> "$SANDBOX/forbidden.log"
+exit 127
+STUB
+done
+cat > "$STUBS/ffmpeg" <<'STUB'
+#!/usr/bin/env bash
+exit 0
 STUB
 cat > "$STUBS/journalctl" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
 chmod +x "$STUBS"/*
+
+# A PATH holding only what the installers need: no python3, no curl, and ffmpeg only where a test adds it.
+BARE="$WORK/bare-path"
+mkdir -p "$BARE"
+for t in bash cat chmod cp dirname basename grep head id mkdir mv perl rm sed seq sleep tail timeout uname; do
+  ln -s "$(command -v "$t")" "$BARE/$t"
+done
+cp "$STUBS/systemctl" "$STUBS/journalctl" "$BARE/"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -36,20 +53,49 @@ new_sandbox() {
   rm -rf "$SANDBOX"
   mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user" "$HOME/.config/hark"
   : > "$SANDBOX/systemctl.log"
-  printf '#!/bin/sh\n# old\nexit 0\n' > "$HOME/.local/bin/hark"
+  printf '#!/bin/sh\n# old\necho "status: ok"\n' > "$HOME/.local/bin/hark"
   chmod +x "$HOME/.local/bin/hark"
   echo "[Service]  # old unit" > "$HOME/.config/systemd/user/hark.service"
   printf '[server]\nlisten = "127.0.0.1:18899"\n' > "$HOME/.config/hark/config.toml"
 }
 
-new_binary() { # $1 = doctor exit code, $2 = models pull exit code (default 0)
-  printf '#!/bin/sh\n# new\nif [ "$1" = doctor ]; then exit %s; fi\nif [ "$1" = models ]; then echo "$*" >> "$SANDBOX/pull.log"; exit %s; fi\nexit 0\n' "$1" "${2:-0}" > "$WORK/hark-new"
+# The new hark: $1 = doctor exit code, $2 = models pull exit code (default 0). `status` answers unless a marker file says otherwise.
+new_binary() {
+  cat > "$WORK/hark-new" <<STUB
+#!/bin/sh
+# new
+echo "\$*" >> "\$SANDBOX/new.log"
+case "\$1" in
+  status)
+    [ -e "\$SANDBOX/hang_for_new" ] && exec sleep 30
+    if [ -e "\$SANDBOX/slow_start" ]; then
+      echo . >> "\$SANDBOX/asked"
+      [ "\$(grep -c . "\$SANDBOX/asked")" -lt 3 ] && exit 1
+    fi
+    if [ -e "\$SANDBOX/unhealthy_for_new" ]; then
+      echo "Error: could not reach hark at http://127.0.0.1:18899: Connection refused" >&2
+      exit 1
+    fi
+    echo "status: ok" ;;
+  doctor) [ $1 = 0 ] || echo "FAIL  default model: not installed"; exit $1 ;;
+  models) echo "\$*" >> "\$SANDBOX/pull.log"; exit ${2:-0} ;;
+esac
+exit 0
+STUB
   chmod +x "$WORK/hark-new"
 }
 
 run_install() {
-  PATH="$STUBS:$PATH" HARK_INSTALL_BIN="$WORK/hark-new" HARK_INSTALL_HEALTH_SECS=2 \
-    bash "${INSTALL_SCRIPT:-$ROOT/scripts/install.sh}" > "$SANDBOX/out.log" 2>&1
+  PATH="${INSTALL_PATH:-$STUBS:$PATH}" HARK_INSTALL_BIN="$WORK/hark-new" HARK_INSTALL_HEALTH_SECS="${HEALTH_SECS:-2}" \
+    bash "${INSTALL_SCRIPT:-$ROOT/scripts/install.sh}" "$@" > "$SANDBOX/out.log" 2>&1
+}
+
+# The sandbox still holds exactly what new_sandbox wrote and nothing was asked of systemd or the new binary.
+untouched() {
+  grep -q "# old" "$HOME/.local/bin/hark" || return 1
+  grep -q "old unit" "$HOME/.config/systemd/user/hark.service" || return 1
+  [[ ! -e "$HOME/.local/bin/hark.prev" && ! -e "$HOME/.config/systemd/user/hark.service.prev" ]] || return 1
+  [[ ! -s "$SANDBOX/systemctl.log" && ! -e "$SANDBOX/new.log" ]]
 }
 
 echo "== refuses to run as root"
@@ -74,12 +120,12 @@ grep -q "# old" "$HOME/.local/bin/hark.prev" || fail "no hark.prev"
 grep -q "old unit" "$HOME/.config/systemd/user/hark.service.prev" || fail "no hark.service.prev"
 grep -q "ExecStart" "$HOME/.config/systemd/user/hark.service" || fail "new unit not installed"
 grep -q "^models pull --defaults --config $HOME/.config/hark/config.toml$" "$SANDBOX/pull.log" || { cat "$SANDBOX/pull.log"; fail "models were not pulled with --defaults"; }
+grep -q "^status --config $HOME/.config/hark/config.toml$" "$SANDBOX/new.log" || { cat "$SANDBOX/new.log"; fail "health was not asked of the installed hark with the config"; }
 
 echo "== --no-models skips the pull"
 new_sandbox nomodels
 new_binary 0
-PATH="$STUBS:$PATH" HARK_INSTALL_BIN="$WORK/hark-new" HARK_INSTALL_HEALTH_SECS=2 \
-  bash "${INSTALL_SCRIPT:-$ROOT/scripts/install.sh}" --no-models > "$SANDBOX/out.log" 2>&1 || { cat "$SANDBOX/out.log"; fail "--no-models install failed"; }
+run_install --no-models || { cat "$SANDBOX/out.log"; fail "--no-models install failed"; }
 [[ ! -e "$SANDBOX/pull.log" ]] || fail "--no-models still pulled"
 
 echo "== a failing model pull restores the previous binary and unit and exits non-zero"
@@ -107,6 +153,94 @@ if run_install; then fail "install succeeded although the new version never beca
 grep -q "# old" "$HOME/.local/bin/hark" || { cat "$SANDBOX/out.log"; fail "binary not restored after a health failure"; }
 grep -q "did not become healthy" "$SANDBOX/out.log" || fail "no health failure message"
 grep -q "previous version is running again" "$SANDBOX/out.log" || fail "rollback did not come back healthy"
+grep -q "could not reach hark at http://127.0.0.1:18899" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "the failure does not name the address hark gave"; }
+! grep -q "8797" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "a message names the default port although the config has another"; }
+
+echo "== a restart that fails because the new binary exits before READY is rolled back"
+new_sandbox restart
+new_binary 0
+touch "$SANDBOX/restart_fails" "$SANDBOX/unhealthy_for_new"
+if run_install; then fail "install succeeded although the restart failed"; fi
+grep -q "# old" "$HOME/.local/bin/hark" || { cat "$SANDBOX/out.log"; fail "binary not restored after a failed restart"; }
+grep -q "old unit" "$HOME/.config/systemd/user/hark.service" || { cat "$SANDBOX/out.log"; fail "unit not restored after a failed restart"; }
+grep -q "rolling back" "$SANDBOX/out.log" || fail "no rollback message after a failed restart"
+grep -q "previous version is running again" "$SANDBOX/out.log" || fail "the old version did not come back after a failed restart"
+[[ "$(grep -c "restart hark.service" "$SANDBOX/systemctl.log")" == 2 ]] || { cat "$SANDBOX/systemctl.log"; fail "service not restarted after the rollback"; }
+grep -q "reset-failed hark.service" "$SANDBOX/systemctl.log" || fail "the rollback did not clear the failed state before restarting"
+
+echo "== the health wait, not the restart exit code, decides"
+new_sandbox restartok
+new_binary 0
+touch "$SANDBOX/restart_fails"
+run_install || { cat "$SANDBOX/out.log"; fail "a restart that failed once but came up was not kept"; }
+grep -q "# new" "$HOME/.local/bin/hark" || fail "new binary not kept although hark answers"
+
+echo "== the health wait keeps asking until the daemon answers"
+new_sandbox slow
+new_binary 0
+touch "$SANDBOX/slow_start"
+HEALTH_SECS=20 run_install || { cat "$SANDBOX/out.log"; fail "a daemon that answers on the third try was not accepted"; }
+[[ "$(grep -c "^status " "$SANDBOX/new.log")" == 3 ]] || { cat "$SANDBOX/new.log"; fail "status was not asked three times"; }
+
+echo "== a status call that hangs is cut off"
+new_sandbox hang
+new_binary 0
+touch "$SANDBOX/hang_for_new"
+SECONDS=0
+if run_install; then fail "install succeeded although status never returned"; fi
+(( SECONDS < 20 )) || fail "a hanging status call held the installer for ${SECONDS} s"
+grep -q "# old" "$HOME/.local/bin/hark" || { cat "$SANDBOX/out.log"; fail "binary not restored after a hanging status"; }
+
+echo "== needs neither python3 nor curl"
+new_sandbox barepath
+new_binary 0
+cp "$STUBS/ffmpeg" "$BARE/ffmpeg"
+INSTALL_PATH="$BARE" run_install || { cat "$SANDBOX/out.log"; fail "install needs something beyond the bare PATH"; }
+grep -q "# new" "$HOME/.local/bin/hark" || fail "new binary not installed with the bare PATH"
+rm "$BARE/ffmpeg"
+
+echo "== without ffmpeg nothing is touched"
+new_sandbox noffmpeg
+new_binary 0
+if INSTALL_PATH="$BARE" run_install; then fail "install succeeded without ffmpeg"; fi
+untouched || { cat "$SANDBOX/out.log"; fail "an install without ffmpeg changed something"; }
+[[ "$(wc -l < "$SANDBOX/out.log")" == 1 ]] || { cat "$SANDBOX/out.log"; fail "expected one message"; }
+grep -q "^missing required tool: ffmpeg .*apt install ffmpeg.*dnf install ffmpeg" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "no ffmpeg message with an install hint"; }
+new_sandbox noffmpegfresh
+rm -rf "$HOME"
+mkdir -p "$HOME"
+new_binary 0
+if INSTALL_PATH="$BARE" run_install; then fail "first install succeeded without ffmpeg"; fi
+[[ -z "$(ls -A "$HOME")" ]] || { cat "$SANDBOX/out.log"; fail "a first install without ffmpeg wrote into HOME"; }
+
+pull_hint() { echo "hark is installed, but hark doctor failed (above); nothing was rolled back. Fetch the models with: $HOME/.local/bin/hark models pull --defaults --config $HOME/.config/hark/config.toml"; }
+
+echo "== --no-models keeps an upgrade that doctor rejects and says how to fetch the models"
+new_sandbox keep
+new_binary 1
+run_install --no-models || { cat "$SANDBOX/out.log"; fail "--no-models exited non-zero on a doctor failure"; }
+grep -q "# new" "$HOME/.local/bin/hark" || fail "--no-models rolled the binary back"
+grep -q "ExecStart" "$HOME/.config/systemd/user/hark.service" || fail "--no-models rolled the unit back"
+grep -q "FAIL  default model" "$SANDBOX/out.log" || fail "the doctor failure was not shown"
+! grep -q "rolling back" "$SANDBOX/out.log" || fail "--no-models announced a rollback"
+! grep -q "disable" "$SANDBOX/systemctl.log" || fail "--no-models disabled the service"
+[[ "$(tail -n 1 "$SANDBOX/out.log")" == "$(pull_hint)" ]] || { cat "$SANDBOX/out.log"; fail "the last line does not say how to fetch the models"; }
+
+echo "== --no-models keeps a first install that doctor rejects"
+new_sandbox keepfresh
+rm -f "$HOME/.local/bin/hark" "$HOME/.config/systemd/user/hark.service"
+new_binary 1
+run_install --no-models || { cat "$SANDBOX/out.log"; fail "--no-models first install exited non-zero on a doctor failure"; }
+grep -q "# new" "$HOME/.local/bin/hark" || fail "--no-models removed the first install"
+! grep -q "disable" "$SANDBOX/systemctl.log" || fail "--no-models disabled a first install"
+[[ "$(tail -n 1 "$SANDBOX/out.log")" == "$(pull_hint)" ]] || { cat "$SANDBOX/out.log"; fail "first install: the last line does not say how to fetch the models"; }
+
+echo "== --no-models still rolls back a service that never turns healthy"
+new_sandbox keephealth
+new_binary 0
+touch "$SANDBOX/unhealthy_for_new"
+if run_install --no-models; then fail "--no-models kept a version that never became healthy"; fi
+grep -q "# old" "$HOME/.local/bin/hark" || fail "--no-models did not restore the binary after a health failure"
 
 echo "== a first install that fails leaves the service stopped"
 new_sandbox first
@@ -185,6 +319,8 @@ grep -q "# new" "$HOME/.local/bin/hark" || fail "new binary not installed"
 [[ "$(helper_marker "$HOME/.local/lib/speaker-helper")" == helper-keep && ! -e "$HOME/.local/lib/speaker-helper.prev" ]] || fail "an archive without a helper touched the installed one"
 ! grep -q "speaker-helper:" "$SANDBOX/out.log" || fail "printed a helper line without a helper"
 
+! ls "$WORK"/*/forbidden.log >/dev/null 2>&1 || { cat "$WORK"/*/forbidden.log; fail "install.sh called curl or python3"; }
+
 echo "== install-macos.sh copies the helper the same way (stubbed Darwin)"
 cat > "$STUBS/uname" <<'STUB'
 #!/usr/bin/env bash
@@ -215,4 +351,45 @@ run_mac "$arch" || { cat "$SANDBOX/out.log"; fail "macOS helper upgrade failed";
 arch="$(make_archive "" march3)"
 run_mac "$arch" || { cat "$SANDBOX/out.log"; fail "macOS install without a helper failed"; }
 [[ "$(helper_marker "$H")" == helper-v2 ]] || fail "macOS: an archive without a helper touched the installed one"
+
+run_mac_pull() {
+  PATH="${INSTALL_PATH:-$STUBS:$PATH}" HARK_INSTALL_BIN="$WORK/hark-new" HARK_INSTALL_HEALTH_SECS="${HEALTH_SECS:-2}" \
+    bash "$ROOT/scripts/install-macos.sh" > "$SANDBOX/out.log" 2>&1
+}
+
+echo "== install-macos.sh waits for hark status before pulling the models"
+new_sandbox macwait
+new_binary 0
+touch "$SANDBOX/slow_start"
+HEALTH_SECS=20 run_mac_pull || { cat "$SANDBOX/out.log"; fail "macOS install with a model pull failed"; }
+[[ "$(grep -c "^status$" "$SANDBOX/new.log")" == 3 ]] || { cat "$SANDBOX/new.log"; fail "macOS: status was not asked until it answered"; }
+grep -q "^models pull --defaults$" "$SANDBOX/pull.log" || fail "macOS: models not pulled"
+! grep -q "warning: ffmpeg" "$SANDBOX/out.log" || fail "macOS: warned although ffmpeg is there"
+! grep -q "8797" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: a message names a fixed port"; }
+
+echo "== install-macos.sh names the address hark gave when it never answers"
+new_sandbox macdown
+new_binary 0
+touch "$SANDBOX/unhealthy_for_new"
+if run_mac_pull; then fail "macOS: succeeded although hark never answered"; fi
+grep -q "did not answer within 2 s.*could not reach hark at http://127.0.0.1:18899" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: no message with the address hark gave"; }
+! grep -q "8797" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: a message names a fixed port"; }
+[[ ! -e "$SANDBOX/pull.log" ]] || fail "macOS: pulled although hark never answered"
+
+echo "== install-macos.sh cuts off a status call that hangs"
+new_sandbox machang
+new_binary 0
+touch "$SANDBOX/hang_for_new"
+SECONDS=0
+if run_mac_pull; then fail "macOS: succeeded although status never returned"; fi
+(( SECONDS < 20 )) || fail "macOS: a hanging status call held the installer for ${SECONDS} s"
+
+echo "== install-macos.sh warns without ffmpeg and carries on"
+new_sandbox macnoffmpeg
+new_binary 0
+rm "$BARE/uname" # a symlink to the real one: cp would write through it
+cp "$STUBS/uname" "$STUBS/launchctl" "$STUBS/xattr" "$BARE/"
+INSTALL_PATH="$BARE" run_mac_pull || { cat "$SANDBOX/out.log"; fail "macOS: install without ffmpeg failed"; }
+grep -q "^warning: ffmpeg .*brew install ffmpeg" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: no ffmpeg warning with the install hint"; }
+! ls "$WORK"/*/forbidden.log >/dev/null 2>&1 || { cat "$WORK"/*/forbidden.log; fail "install-macos.sh called curl or python3"; }
 echo "install script tests passed"

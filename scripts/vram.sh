@@ -83,7 +83,7 @@ sample() {
 
 # fire_pair TAG URL ROUND SKIP: two concurrent requests, sampling VRAM until both finish.
 fire_pair() {
-  local tag="$1" url="$2" r="$3" skip="$4" c
+  local tag="$1" url="$2" r="$3" skip="$4" c PID_a="" PID_b=""
   for c in a b; do
     curl -fsS -o "$WORK/out-$tag-$r-$c.txt" -w "%{http_code}\n" "$url/v1/audio/transcriptions" \
       -F "file=@$WORK/$c.wav" -F "model=$MODEL_ID" -F language=en -F response_format=text \

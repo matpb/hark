@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs hark (built here, or bundled in a release archive) as a systemd user service and runs `hark doctor`; rerun to upgrade. Downloads the default and VAD models unless --no-models is given.
-# Also copies an archive's speaker-helper/ to ~/.local/lib/speaker-helper (previous kept as .prev); a failed health wait, model pull or doctor run restores the previous binary, unit and helper.
+# Also copies an archive's speaker-helper/ to ~/.local/lib/speaker-helper (previous kept as .prev); a failed health wait, model pull or doctor run restores the previous binary, unit and helper (with --no-models a doctor failure is only reported).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,10 +32,14 @@ HELPER_SRC=""
 if [[ -f speaker-helper/speaker-helper ]]; then HELPER_SRC="$PWD/speaker-helper"; fi
 HELPER_DIR="$HOME/.local/lib/speaker-helper"
 
-tools=(systemctl curl python3)
-[[ -z "${HARK_INSTALL_BIN:-}" ]] && tools+=(cargo cmake glslc ffmpeg)
+if ! command -v ffmpeg >/dev/null; then
+  echo "missing required tool: ffmpeg (hark decodes audio with it); install it with your package manager, for example sudo apt install ffmpeg or sudo dnf install ffmpeg, then rerun scripts/install.sh" >&2
+  exit 1
+fi
+tools=(systemctl timeout)
+[[ -z "${HARK_INSTALL_BIN:-}" ]] && tools+=(cargo cmake glslc)
 for tool in "${tools[@]}"; do
-  command -v "$tool" >/dev/null || { echo "missing required tool: $tool (see README requirements)" >&2; exit 1; }
+  command -v "$tool" >/dev/null || { echo "missing required tool: $tool (see docs/install.md)" >&2; exit 1; }
 done
 
 if [[ -z "${HARK_INSTALL_BIN:-}" ]]; then
@@ -93,21 +97,17 @@ else
   echo "config: $CONFIG written (commented defaults)"
 fi
 
-listen_addr() {
-  python3 -I - "$CONFIG" <<'PY'
-import sys, tomllib
-with open(sys.argv[1], "rb") as f:
-    listen = tomllib.load(f).get("server", {}).get("listen", "127.0.0.1:8797")
-host, _, port = listen.rpartition(":")
-host = {"0.0.0.0": "127.0.0.1", "[::]": "[::1]"}.get(host, host)
-print(f"{host}:{port}")
-PY
-}
-
+# Healthy means `status` of the installed binary gets an answer; it reads the address and key from the config.
+# On failure HEALTH_ERROR holds what status last said, which names the address it asked.
 wait_healthy() {
-  local listen="$1" end=$((SECONDS + HEALTH_SECS))
+  local end=$((SECONDS + HEALTH_SECS)) out
+  HEALTH_ERROR=""
   while (( SECONDS < end )); do
-    if curl -fsS --max-time 3 "http://$listen/health" >/dev/null 2>&1; then return 0; fi
+    if out="$(timeout 5 "$BIN" status --config "$CONFIG" 2>&1)"; then
+      HEALTH="$(grep -m1 '^status:' <<<"$out" || true)"
+      return 0
+    fi
+    if [[ -n "$out" ]]; then HEALTH_ERROR="$out"; fi
     if [[ "$(systemctl --user is-active hark.service || true)" == failed ]]; then return 1; fi
     sleep 0.5
   done
@@ -129,8 +129,10 @@ rollback() {
     if (( had_helper )); then cp -a "$HELPER_DIR.prev" "$HELPER_DIR"; fi
   fi
   if (( had_bin )); then
+    # A crash loop can leave the unit at its start limit, which refuses a restart.
+    systemctl --user reset-failed hark.service >/dev/null 2>&1 || true
     restart_service || true
-    if wait_healthy "$LISTEN"; then
+    if wait_healthy; then
       echo "the previous version is running again" >&2
     else
       echo "the previous version did not become healthy either; see journalctl --user -u hark.service" >&2
@@ -142,16 +144,17 @@ rollback() {
 }
 
 echo "== service"
-LISTEN="$(listen_addr)"
-restart_service
-echo "waiting for http://$LISTEN/health"
-if ! wait_healthy "$LISTEN"; then
-  echo "hark did not become healthy within ${HEALTH_SECS} s; recent log:" >&2
+# With Type=notify the restart exits 1 when hark dies before READY, so the health wait decides.
+restart_service || echo "restarting hark.service failed; checking whether hark comes up anyway" >&2
+echo "waiting for hark to answer"
+if ! wait_healthy; then
+  echo "hark did not become healthy within ${HEALTH_SECS} s${HEALTH_ERROR:+: $HEALTH_ERROR}" >&2
+  echo "recent log:" >&2
   journalctl --user -u hark.service -n 30 --no-pager >&2 || true
   rollback
   exit 1
 fi
-echo "health: $(curl -fsS --max-time 3 "http://$LISTEN/health")"
+echo "health: ${HEALTH#status: }"
 
 if (( PULL_MODELS )); then
   echo "== models"
@@ -165,6 +168,10 @@ fi
 
 echo "== doctor"
 if ! "$BIN" doctor --config "$CONFIG"; then
+  if (( ! PULL_MODELS )); then
+    echo "hark is installed, but hark doctor failed (above); nothing was rolled back. Fetch the models with: $BIN models pull --defaults --config $CONFIG"
+    exit 0
+  fi
   echo "hark doctor reported a failure after the upgrade" >&2
   rollback
   exit 1
