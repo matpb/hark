@@ -155,6 +155,7 @@ impl Daemon {
 
 /// Config text for a daemon under `dir`. `server_extra` lands inside `[server]`, `extra` is
 /// appended verbatim, `extra_dirs` is the TOML array of read-only model directories.
+/// Paths are TOML literal strings, so Windows separators need no escaping.
 pub fn config_text(
     dir: &Path,
     listen: &str,
@@ -163,7 +164,7 @@ pub fn config_text(
     extra_dirs: &str,
 ) -> String {
     format!(
-        "[server]\nlisten = \"{listen}\"\n{server_extra}\n[jobs]\ndir = \"{d}/jobs\"\n[models]\ndir = \"{d}/models\"\nextra_dirs = {extra_dirs}\n{extra}\n",
+        "[server]\nlisten = \"{listen}\"\n{server_extra}\n[jobs]\ndir = '{d}/jobs'\n[models]\ndir = '{d}/models'\nextra_dirs = {extra_dirs}\n{extra}\n",
         d = dir.display()
     )
 }

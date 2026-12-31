@@ -86,8 +86,8 @@ fn a_second_serve_on_the_same_jobs_dir_refuses_and_leaves_a_running_job_untouche
             "[]",
         )
         .replace(
-            &format!("dir = \"{}/jobs\"", dir.display()),
-            &format!("dir = \"{}\"", jobs.display()),
+            &format!("dir = '{}/jobs'", dir.display()),
+            &format!("dir = '{}'", jobs.display()),
         );
         let (refused, log) = refuses(&dir, &cfg);
         attempts += 1;

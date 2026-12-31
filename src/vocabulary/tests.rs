@@ -384,7 +384,7 @@ async fn sighup_reloads_the_config_and_polling_reloads_changed_files() {
     std::fs::write(
         &cfg_path,
         format!(
-            "[vocabulary.default]\nterms = [\"Before\"]\nfiles = [\"{}\"]\n",
+            "[vocabulary.default]\nterms = [\"Before\"]\nfiles = ['{}']\n",
             terms_file.display()
         ),
     )
@@ -412,12 +412,15 @@ async fn sighup_reloads_the_config_and_polling_reloads_changed_files() {
         "file poll did not reload"
     );
 
-    std::fs::write(&cfg_path, "[vocabulary.default]\nterms = [\"After\"]\n").unwrap();
-    let pid = std::process::id().to_string();
-    let st = std::process::Command::new("kill")
-        .args(["-HUP", &pid])
-        .status()
-        .unwrap();
-    assert!(st.success());
-    assert!(wait_for(s(&["After"])).await, "SIGHUP did not reload");
+    #[cfg(unix)]
+    {
+        std::fs::write(&cfg_path, "[vocabulary.default]\nterms = [\"After\"]\n").unwrap();
+        let pid = std::process::id().to_string();
+        let st = std::process::Command::new("kill")
+            .args(["-HUP", &pid])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(wait_for(s(&["After"])).await, "SIGHUP did not reload");
+    }
 }

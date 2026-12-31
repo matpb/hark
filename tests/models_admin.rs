@@ -79,7 +79,7 @@ fn pull_load_unload_and_delete_a_real_model_and_drive_it_from_the_cli() {
     let extra = dir.join("extra");
     std::fs::create_dir_all(&extra).unwrap();
     std::fs::write(extra.join("ggml-base.bin"), b"read-only fake").unwrap();
-    let cfg_extra = format!("[\"{}\"]", extra.display());
+    let cfg_extra = format!("['{}']", extra.display());
     let d = start_with(
         "admin",
         "",
@@ -429,7 +429,7 @@ fn the_cli_sends_the_bearer_key_and_exits_non_zero_without_it() {
     std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let d = start_with(
         "cli-key",
-        &format!("api_key_file = \"{}\"", key.display()),
+        &format!("api_key_file = '{}'", key.display()),
         "[engine]\npreload = false\n",
         "[]",
         &[],

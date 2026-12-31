@@ -1678,8 +1678,12 @@ async fn the_401_carries_a_challenge_and_no_cors_headers() {
 
 #[tokio::test]
 async fn an_unreadable_key_file_fails_closed() {
+    let key = key_file("loose", 0o644);
+    // Windows has no file modes; a missing file is as unreadable there.
+    #[cfg(not(unix))]
+    std::fs::remove_file(&key).unwrap();
     let mut cfg = Config::default();
-    cfg.server.api_key_file = key_file("loose", 0o644).display().to_string();
+    cfg.server.api_key_file = key.display().to_string();
     let app = app_with("loose", cfg);
     let (status, _, _) = call(
         app.clone(),
