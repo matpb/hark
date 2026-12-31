@@ -920,6 +920,7 @@ fn speaker_options() -> JobOptions {
         prompt: None,
         vocabulary: Vec::new(),
         keywords: Vec::new(),
+        corrections: Vec::new(),
         temperature: 0.0,
         vad: None,
         granularities: Vec::new(),

@@ -235,6 +235,7 @@ fn job_options(
         prompt: req.opts.prompt.clone(),
         vocabulary,
         keywords: req.opts.keywords.clone(),
+        corrections: state.config.correction_rules(),
         temperature: req.opts.temperature,
         vad: req.opts.vad,
         granularities: req.granularities.clone(),

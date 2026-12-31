@@ -75,6 +75,9 @@ pub struct JobOptions {
     /// Request `keywords`; absent in job.json written before they existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
+    /// Config `[corrections]` at submit; absent in job.json written before they existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<(String, String)>,
     pub temperature: f32,
     pub vad: Option<bool>,
     pub granularities: Vec<String>,
@@ -93,6 +96,7 @@ impl JobOptions {
             keywords: self.keywords.clone(),
             temperature: self.temperature,
             vad: self.vad,
+            corrections: self.corrections.clone(),
         }
     }
 }
@@ -1276,7 +1280,8 @@ impl JobManager {
             }
             segments.extend(chunk.segments);
         }
-        let (segments, repetitions) = pipeline::finalize_segments(segments);
+        let (mut segments, repetitions) = pipeline::finalize_segments(segments);
+        pipeline::correct_segments(&mut segments, &rec.options.corrections);
         for r in &repetitions {
             tracing::warn!(
                 job = %id,
@@ -1316,6 +1321,7 @@ mod tests {
             prompt: None,
             vocabulary: vec!["Kubernetes".into()],
             keywords: Vec::new(),
+            corrections: Vec::new(),
             temperature: 0.0,
             vad: None,
             granularities: Vec::new(),
@@ -1805,6 +1811,108 @@ mod tests {
         let back: JobOptions = serde_json::from_str(&json).unwrap();
         assert_eq!(back, o);
         assert_eq!(back.decode_options().keywords, ["Ghidra", "Zstandard"]);
+    }
+
+    /// Fake engine that applies the rules it is given, as `WhisperEngine::run` does.
+    struct Applying;
+
+    impl Transcriber for Applying {
+        fn transcribe(
+            &self,
+            _m: &ModelRef,
+            _a: &[f32],
+            o: &DecodeOptions,
+        ) -> Result<Transcription, EngineError> {
+            let mut segments = vec![seg(0, 0.0, 1.0, " okpi")];
+            pipeline::correct_segments(&mut segments, &o.corrections);
+            Ok(Transcription {
+                segments,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn rules(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn corrections_are_stored_at_submit_and_applied_to_the_result_once() {
+        for (tag, engine) in [
+            (
+                "fix-raw",
+                Arc::new(Fake {
+                    runs: AtomicUsize::new(0),
+                    gate: None,
+                }) as Arc<dyn Transcriber>,
+            ),
+            ("fix-applying", Arc::new(Applying)),
+        ] {
+            let said = if tag == "fix-raw" { "chunk0" } else { "okpi" };
+            let (m, base) = manager(tag, engine);
+            let wav = base.join("c.wav");
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+            for _ in 0..(16000 * 3) {
+                w.write_sample(0i16).unwrap();
+            }
+            w.finalize().unwrap();
+            m.start();
+            let mut o = opts();
+            // Chaining rules: a second pass would turn "mid" into "end".
+            o.corrections = rules(&[(said, "mid"), ("mid", "end")]);
+            let rec = m
+                .submit(
+                    "job_cccccccccccccccc".into(),
+                    o.clone(),
+                    Source::Path {
+                        path: wav.display().to_string(),
+                    },
+                )
+                .unwrap();
+            wait_for(&m, &rec.id, Status::Succeeded);
+            let stored: Value = serde_json::from_slice(
+                &std::fs::read(m.store.job_dir(&rec.id).join("job.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                stored["options"]["corrections"],
+                json!([[said, "mid"], ["mid", "end"]])
+            );
+            assert_eq!(m.get(&rec.id).unwrap().options, o);
+            let (r, _) = m.result(&rec.id).unwrap();
+            assert_eq!(r.segments[0].text, " mid", "{tag}");
+            assert_eq!(r.segments[0].words[0].word, "mid", "{tag}");
+            m.stop();
+        }
+    }
+
+    #[test]
+    fn job_json_without_corrections_loads_and_rules_reach_the_decode_options() {
+        let rec = JobRecord::new(
+            "job_aaaaaaaaaaaaaaaa".into(),
+            opts(),
+            Source::Path { path: "/a".into() },
+            1,
+        );
+        let stored = serde_json::to_string(&rec).unwrap();
+        assert!(!stored.contains("corrections"), "{stored}");
+        let back: JobRecord = serde_json::from_str(&stored).unwrap();
+        assert!(back.options.corrections.is_empty());
+        assert!(back.options.decode_options().corrections.is_empty());
+        let mut with = opts();
+        with.corrections = rules(&[("OKPI", "OKAPI")]);
+        let json = serde_json::to_string(&with).unwrap();
+        let back: JobOptions = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.decode_options().corrections, with.corrections);
     }
 
     /// Fake engine that records the keywords it is given and refuses them as too long.

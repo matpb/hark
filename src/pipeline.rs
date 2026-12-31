@@ -222,6 +222,35 @@ pub fn canonical_case(text: &str, terms: &[String]) -> String {
         return text.to_string();
     }
     mixed.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    let pairs: Vec<(&str, &str)> = mixed.into_iter().map(|t| (t, t)).collect();
+    scan_words(text, &pairs)
+}
+
+/// Replaces whole words equal to a rule's `from`, ignoring case, with its `to`; longest `from` first.
+pub fn replace_words(text: &str, rules: &[(String, String)]) -> String {
+    if rules.is_empty() {
+        return text.to_string();
+    }
+    let mut pairs: Vec<(&str, &str)> = rules
+        .iter()
+        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .collect();
+    pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.chars().count()));
+    scan_words(text, &pairs)
+}
+
+/// Applies the rules to the text and the words of every segment.
+pub fn correct_segments(segments: &mut [Segment], rules: &[(String, String)]) {
+    for seg in segments {
+        seg.text = replace_words(&seg.text, rules);
+        for w in &mut seg.words {
+            w.word = replace_words(&w.word, rules);
+        }
+    }
+}
+
+/// One left-to-right pass: at each word start the first matching `from` is written as its `to`.
+fn scan_words(text: &str, pairs: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_alnum = false;
     let mut i = 0;
@@ -230,14 +259,14 @@ pub fn canonical_case(text: &str, terms: &[String]) -> String {
         let found = if prev_alnum {
             None
         } else {
-            mixed.iter().find_map(|t| {
-                let n = match_len(rest, t)?;
+            pairs.iter().find_map(|&(from, to)| {
+                let n = match_len(rest, from)?;
                 let after_ok = !rest[n..].chars().next().is_some_and(char::is_alphanumeric);
-                after_ok.then_some((n, *t))
+                after_ok.then_some((n, to))
             })
         };
-        if let Some((n, t)) = found {
-            out.push_str(t);
+        if let Some((n, to)) = found {
+            out.push_str(to);
             i += n;
             prev_alnum = true;
             continue;
@@ -2796,5 +2825,101 @@ mod tests {
             "Laravel and laravel, Hark TMUX"
         );
         assert_eq!(canonical_case("Okapi", &[]), "Okapi");
+    }
+
+    fn rules(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect()
+    }
+
+    fn worded(text: &str, words: &[(&str, f64, f64)]) -> Segment {
+        Segment {
+            id: 7,
+            seek_cs: 120,
+            tokens: vec![3, 1, 4],
+            avg_logprob: -0.25,
+            no_speech_prob: 0.5,
+            words: words
+                .iter()
+                .map(|&(w, start, end)| Word {
+                    word: w.into(),
+                    start,
+                    end,
+                })
+                .collect(),
+            ..seg(1.2, 2.8, text)
+        }
+    }
+
+    #[test]
+    fn corrections_replace_whole_words_and_keep_times() {
+        let r = rules(&[("OKPI", "OKAPI"), ("Datagrid", "DataGrid")]);
+        for (from, to) in [
+            ("The okpi's app, OKPI.", "The OKAPI's app, OKAPI."),
+            ("OKPIs and xOKPI", "OKPIs and xOKPI"),
+            ("OKPI2 2OKPI éOKPI OKPIé", "OKPI2 2OKPI éOKPI OKPIé"),
+            ("datagrid-view", "DataGrid-view"),
+            ("DATAGRID", "DataGrid"),
+            ("okpi OKPI,okpi", "OKAPI OKAPI,OKAPI"),
+            ("", ""),
+        ] {
+            assert_eq!(replace_words(from, &r), to, "{from:?}");
+        }
+        let overlapping = rules(&[("data", "X"), ("data-grid", "Y")]);
+        assert_eq!(replace_words("Data-Grid data", &overlapping), "Y X");
+        assert_eq!(
+            replace_words(&"okpi ".repeat(100_000), &r),
+            "OKAPI ".repeat(100_000)
+        );
+
+        let times = [(1.2, 1.5), (1.6, 2.1), (2.2, 2.8)];
+        let of = |words: [&str; 3], text: &str| {
+            let w: Vec<_> = words
+                .iter()
+                .zip(times)
+                .map(|(w, (s, e))| (*w, s, e))
+                .collect();
+            worded(text, &w)
+        };
+        let mut segments = vec![
+            of(["Open", "OKPI", "now"], " Open OKPI now"),
+            of([" a", " datagrid", " b"], " a datagrid b"),
+        ];
+        correct_segments(&mut segments, &r);
+        assert_eq!(
+            segments,
+            vec![
+                of(["Open", "OKAPI", "now"], " Open OKAPI now"),
+                of([" a", " DataGrid", " b"], " a DataGrid b"),
+            ]
+        );
+        correct_segments(&mut [], &r);
+    }
+
+    #[test]
+    fn corrections_do_not_chain() {
+        let r = rules(&[("A", "B"), ("B", "C")]);
+        assert_eq!(replace_words("A", &r), "B");
+        assert_eq!(replace_words("a b", &r), "B C");
+        let inside = rules(&[("grid", "data-grid")]);
+        assert_eq!(replace_words("grid grid", &inside), "data-grid data-grid");
+        let mut segments = vec![worded(" A B", &[("A", 0.0, 1.0), ("B", 1.0, 2.0)])];
+        correct_segments(&mut segments, &r);
+        assert_eq!(
+            segments,
+            vec![worded(" B C", &[("B", 0.0, 1.0), ("C", 1.0, 2.0)])]
+        );
+    }
+
+    #[test]
+    fn corrections_empty_list_changes_nothing() {
+        let text = " The okpi's datagrid, OKPI. ";
+        assert_eq!(replace_words(text, &[]), text);
+        let before = vec![worded(text, &[("okpi's", 0.0, 1.0)])];
+        let mut segments = before.clone();
+        correct_segments(&mut segments, &[]);
+        assert_eq!(segments, before);
     }
 }

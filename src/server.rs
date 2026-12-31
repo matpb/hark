@@ -737,6 +737,7 @@ fn validate_fields_for(form: Form, diarized: bool) -> Result<ParsedRequest, ApiE
             keywords,
             temperature,
             vad,
+            corrections: Vec::new(),
         },
     })
 }
@@ -937,6 +938,7 @@ async fn transcribe(
         .vocabulary
         .resolve(req.vocabulary.as_deref())
         .map_err(ApiError::from)?;
+    req.opts.corrections = state.config.correction_rules();
     meta.model = req.model.clone();
     meta.lane = req.lane.as_str();
     let (entry, path) = state
@@ -1534,6 +1536,43 @@ mod tests {
             vec![],
         ];
         assert_eq!(seen, want);
+    }
+
+    struct RuleRecorder(std::sync::Mutex<Vec<Vec<(String, String)>>>);
+    impl Transcriber for RuleRecorder {
+        fn transcribe(
+            &self,
+            _m: &ModelRef,
+            _a: &[f32],
+            o: &DecodeOptions,
+        ) -> Result<Transcription, EngineError> {
+            self.0.lock().unwrap().push(o.corrections.clone());
+            Ok(Transcription::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn corrections_reach_the_engine_whatever_x_vocabulary_says() {
+        let table = "[corrections]\n\"OKPI\" = \"OKAPI\"\n\"Datagrid\" = \"DataGrid\"\n";
+        let want: Vec<(String, String)> = [("Datagrid", "DataGrid"), ("OKPI", "OKAPI")]
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .into();
+        for (tag, toml, want) in [("rules", table, want), ("norules", "", Vec::new())] {
+            let cfg = Config::from_toml(toml).unwrap();
+            let rec = Arc::new(RuleRecorder(Default::default()));
+            let vocab = VocabularyStore::new(&cfg.vocabulary);
+            let app = router(test_state(tag, cfg, rec.clone(), vocab));
+            let f = wav(16000, 32000);
+            for val in [Some(&b"none"[..]), None] {
+                let mut fields: Vec<(&str, &[u8])> = vec![("file", &f), ("model", b"whisper-1")];
+                if let Some(v) = val {
+                    fields.push(("x_vocabulary", v));
+                }
+                let (s, v, _) = call(app.clone(), multipart(&fields)).await;
+                assert_eq!(s, StatusCode::OK, "{v}");
+            }
+            assert_eq!(*rec.0.lock().unwrap(), [want.clone(), want], "{tag}");
+        }
     }
 
     /// Records (profile terms, keywords) per decode; fails with `KeywordsTooLong` when `refuse` is set.
@@ -2305,6 +2344,45 @@ mod tests {
         let (s, v, _) = call(j.app.clone(), r("?response_format=xml")).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert_envelope(&v, "invalid_value");
+        j.state.jobs.stop();
+    }
+
+    #[tokio::test]
+    async fn corrections_are_snapshotted_at_submit_and_shown_in_every_job_format() {
+        let cfg = Config::from_toml("[corrections]\n\"World\" = \"OKAPI\"\n").unwrap();
+        let j = jobs_app_with("fixes", cfg, true);
+        let path = j.root.join("a.wav").display().to_string();
+        let (s, v, _) = call(
+            j.app.clone(),
+            json_post(
+                "/hark/v1/jobs",
+                json!({"path": path, "model": "whisper-1", "x_vocabulary": "none"}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            j.state.jobs.get(&id).unwrap().options.corrections,
+            [("World".to_string(), "OKAPI".to_string())]
+        );
+        wait_job(&j.app, &id, "succeeded").await;
+        let r = |q: &str| get(&format!("/hark/v1/jobs/{id}/result{q}"));
+        let (_, v, _) = call(j.app.clone(), r("")).await;
+        assert_eq!(v["text"], "hello OKAPI");
+        let (_, _, body) = call(j.app.clone(), r("?response_format=text")).await;
+        assert_eq!(body, "hello OKAPI");
+        let (_, _, body) = call(j.app.clone(), r("?response_format=srt")).await;
+        assert_eq!(body, "1\n00:00:00,000 --> 00:00:01,500\nhello OKAPI\n\n");
+        let (_, _, body) = call(j.app.clone(), r("?response_format=vtt")).await;
+        assert_eq!(
+            body,
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nhello OKAPI\n\n"
+        );
+        let q = "?response_format=verbose_json&timestamp_granularities[]=word&timestamp_granularities[]=segment";
+        let (_, v, _) = call(j.app.clone(), r(q)).await;
+        assert_eq!(v["segments"][0]["text"], " hello OKAPI");
+        assert_eq!(v["words"][1]["word"], "OKAPI");
         j.state.jobs.stop();
     }
 

@@ -57,3 +57,9 @@ max_queued = 100                 # queued jobs beyond this get 429
 # terms = ["Kubernetes", "PostgreSQL"]
 # files = []                     # text files, one term per line
 # wspr_config = ""               # path to a Wspr config.json to import its custom vocabulary
+
+# Word corrections, applied after decoding in every output format: a whole word equal to a key,
+# ignoring case, is written as its value. Empty by default; a change needs a restart.
+# [corrections]
+# "OKPI" = "OKAPI"
+# "Datagrid" = "DataGrid"

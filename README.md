@@ -492,6 +492,18 @@ Limits and errors, all 400 with `param: "keywords"`:
 - At most 100 keywords (`too_many_keywords`) of at most 50 characters each. Items are trimmed, then an empty item, a `<` or `>`, a line break or another control character is `invalid_value`. Repeats ignoring case are dropped.
 - Whisper keeps 223 prompt tokens (half its 448-token text context, minus the previous-text marker). When the prompt is too long, profile terms are dropped from the end first; keywords never are. If the keywords and the request `prompt` alone do not fit, the request fails with `keywords_too_long` instead of silently losing terms.
 
+## Word corrections
+
+`[corrections]` in the config file replaces words after decoding, so every client gets the corrected word in every output format: `json`, `text`, `srt`, `vtt`, `verbose_json` words and segments, diarized output and jobs.
+
+```toml
+[corrections]
+"OKPI" = "OKAPI"
+"Datagrid" = "DataGrid"
+```
+
+A whole word equal to a key, ignoring case, is written as its value: "okpi's" becomes "OKAPI's" and "datagrid-view" becomes "DataGrid-view", while "OKPIs" stays. A replaced word is not matched again. Keys and values are single words of at most 64 characters, with at most 200 entries, and two keys may not differ only in case. The list is empty by default, applies whatever `x_vocabulary` says, and is read at start. A job keeps the list it was submitted with.
+
 ## Security notes
 
 - hark binds to `127.0.0.1` and refuses to start on a non-loopback address unless `server.allow_non_loopback = true`. If you expose it, set `api_key_file` too.

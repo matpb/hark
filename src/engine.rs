@@ -44,6 +44,8 @@ pub struct DecodeOptions {
     pub temperature: f32,
     /// Request `x_vad`; `None` uses the configured default.
     pub vad: Option<bool>,
+    /// Config `[corrections]` as `(from, to)`, applied to the finished transcript.
+    pub corrections: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +136,8 @@ pub trait Transcriber: Send + Sync + 'static {
         }
         let mut opts = (*chunk.opts).clone();
         opts.language = chunk.language.clone().or(opts.language);
+        // A job is corrected once, when it is assembled.
+        opts.corrections.clear();
         let slice = &chunk.audio[chunk.span.start..chunk.span.end];
         let mut t = self.transcribe(&chunk.model, slice, &opts)?;
         let offset = chunk.span.start as f64 / f64::from(crate::audio::SAMPLE_RATE);
@@ -1735,7 +1739,8 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
         if n > 0 {
             tracing::info!("dropped end repeat words={n}");
         }
-        let (segments, repetitions) = pipeline::finalize_segments(segments);
+        let (mut segments, repetitions) = pipeline::finalize_segments(segments);
+        pipeline::correct_segments(&mut segments, &opts.corrections);
         for r in &repetitions {
             tracing::warn!(
                 phrase_words = r.phrase_words,
@@ -2795,6 +2800,7 @@ mod pinned_tests {
         run_gate: Mutex<Option<Gate>>,
         no_room: AtomicBool,
         lose_states: AtomicBool,
+        says: Vec<Segment>,
     }
 
     impl Fake {
@@ -2847,7 +2853,10 @@ mod pinned_tests {
             if self.lose_states.load(Ordering::SeqCst) {
                 return Err(ChunkFailure::StateLost("gone".into()));
             }
-            Ok(ChunkOut::default())
+            Ok(ChunkOut {
+                segments: self.says.clone(),
+                detected: None,
+            })
         }
     }
 
@@ -2896,6 +2905,92 @@ mod pinned_tests {
             assert!(Instant::now() < end, "still {:?}", resident(e));
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn corrections_reach_every_format() {
+        let word = |w: &str, start: f64, end: f64| pipeline::Word {
+            word: w.into(),
+            start,
+            end,
+        };
+        let said = Segment {
+            id: 0,
+            seek_cs: 0,
+            start: 0.0,
+            end: 1.5,
+            text: " Open okpi now".into(),
+            tokens: Vec::new(),
+            avg_logprob: 0.0,
+            no_speech_prob: 0.0,
+            words: vec![
+                word("Open", 0.0, 0.5),
+                word("okpi", 0.5, 1.0),
+                word("now", 1.0, 1.5),
+            ],
+        };
+        let e = WhisperEngine::with_backend(
+            Fake {
+                says: vec![said],
+                ..Fake::default()
+            },
+            SchedulerConfig {
+                states: 1,
+                max_interactive_waiting: 8,
+            },
+        );
+        let opts = DecodeOptions {
+            corrections: vec![("OKPI".into(), "OKAPI".into())],
+            ..DecodeOptions::default()
+        };
+        let audio = vec![0.0; 32_000];
+        let out = e.transcribe(&model("base"), &audio, &opts).unwrap();
+        // The json and text formats are both this string.
+        assert_eq!(out.text(), "Open OKAPI now");
+        let both = ["word".to_string(), "segment".to_string()];
+        let v = crate::format::verbose_json(&out, 2.0, 0.0, &both);
+        assert_eq!(v["text"], "Open OKAPI now");
+        assert_eq!(v["segments"][0]["text"], " Open OKAPI now");
+        assert_eq!(
+            v["words"],
+            serde_json::json!([
+                {"word": "Open", "start": 0.0, "end": 0.5},
+                {"word": "OKAPI", "start": 0.5, "end": 1.0},
+                {"word": "now", "start": 1.0, "end": 1.5},
+            ])
+        );
+        assert_eq!(
+            crate::format::render_srt(&out.segments),
+            "1\n00:00:00,000 --> 00:00:01,500\nOpen OKAPI now\n\n"
+        );
+        assert_eq!(
+            crate::format::render_vtt(&out.segments),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nOpen OKAPI now\n\n"
+        );
+
+        let plain = e
+            .transcribe(&model("base"), &audio, &DecodeOptions::default())
+            .unwrap();
+        assert_eq!(plain.text(), "Open okpi now");
+        assert_eq!(plain.segments[0].words[1].word, "okpi");
+
+        // A job chunk stays as decoded; the job corrects once, when it is assembled.
+        let chunk = JobChunk {
+            job_id: "job".into(),
+            index: 0,
+            last: true,
+            model: model("base"),
+            audio: Arc::new(audio),
+            span: Span {
+                start: 0,
+                end: 32_000,
+            },
+            opts: Arc::new(opts),
+            language: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let done = e.run_job_chunk(&chunk).unwrap();
+        assert_eq!(done.segments[0].text, " Open okpi now");
     }
 
     #[test]

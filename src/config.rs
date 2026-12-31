@@ -28,7 +28,12 @@ pub struct Config {
     pub jobs: JobsConfig,
     pub diarization: DiarizationConfig,
     pub vocabulary: BTreeMap<String, VocabularyProfile>,
+    /// Whole words replaced after decoding, ignoring case: heard = written.
+    pub corrections: BTreeMap<String, String>,
 }
+
+const MAX_CORRECTIONS: usize = 200;
+const MAX_CORRECTION_CHARS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -471,6 +476,7 @@ impl Config {
                 )));
             }
         }
+        self.validate_corrections()?;
         if self.engine.recycle_after_chunks > 1_000_000_000 {
             return Err(ConfigError::Invalid(
                 "engine.recycle_after_chunks must be 0 or at most 1000000000".into(),
@@ -497,6 +503,46 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    fn validate_corrections(&self) -> Result<(), ConfigError> {
+        let invalid = |m: String| Err(ConfigError::Invalid(format!("[corrections] {m}")));
+        let n = self.corrections.len();
+        if n > MAX_CORRECTIONS {
+            return invalid(format!("has {n} entries; at most {MAX_CORRECTIONS}"));
+        }
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for (from, to) in &self.corrections {
+            for s in [from, to] {
+                if s.trim().is_empty() {
+                    return invalid(format!("{s:?} must not be empty"));
+                }
+                if s.contains(char::is_whitespace) {
+                    return invalid(format!("{s:?} must be a single word"));
+                }
+                if s.contains(char::is_control) {
+                    return invalid(format!("{s:?} must not contain control characters"));
+                }
+                if s.chars().count() > MAX_CORRECTION_CHARS {
+                    return invalid(format!(
+                        "{s:?} must be at most {MAX_CORRECTION_CHARS} characters"
+                    ));
+                }
+            }
+            let folded = from.chars().flat_map(char::to_lowercase).collect();
+            if let Some(other) = seen.insert(folded, from) {
+                return invalid(format!("{other:?} and {from:?} differ only in case"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `[corrections]` as the `(from, to)` pairs the decode options carry.
+    pub fn correction_rules(&self) -> Vec<(String, String)> {
+        self.corrections
+            .iter()
+            .map(|(from, to)| (from.clone(), to.clone()))
+            .collect()
     }
 
     /// Address clients dial: `server.listen`, with a wildcard bind (0.0.0.0, [::]) replaced by loopback.
@@ -789,6 +835,88 @@ mod tests {
         }
         assert!(valid_profile_name("default"));
         assert!(!valid_profile_name(""));
+    }
+
+    #[test]
+    fn corrections_are_validated() {
+        let load = |body: &str| Config::from_toml(&format!("[corrections]\n{body}"));
+        let refused = |body: &str, want: &str| match load(body) {
+            Err(ConfigError::Invalid(m)) => assert_eq!(m, want, "{body:?}"),
+            other => panic!("{body:?}: {other:?}"),
+        };
+        assert!(Config::default().corrections.is_empty());
+        assert!(Config::from_toml("").unwrap().corrections.is_empty());
+        assert!(load("").unwrap().corrections.is_empty());
+        let c = load("\"OKPI\" = \"OKAPI\"\n\"Datagrid\" = \"DataGrid\"").unwrap();
+        assert_eq!(
+            c.corrections,
+            BTreeMap::from([
+                ("Datagrid".to_string(), "DataGrid".to_string()),
+                ("OKPI".to_string(), "OKAPI".to_string()),
+            ])
+        );
+        assert_eq!(
+            c.correction_rules(),
+            [("Datagrid", "DataGrid"), ("OKPI", "OKAPI")]
+                .map(|(f, t)| (f.to_string(), t.to_string()))
+        );
+        assert!(load("a = \"b\"\nb = \"c\"\nc = \"c\"").is_ok());
+
+        refused("\"\" = \"x\"", "[corrections] \"\" must not be empty");
+        refused("x = \"\"", "[corrections] \"\" must not be empty");
+        refused("\"  \" = \"x\"", "[corrections] \"  \" must not be empty");
+        refused("x = \" \"", "[corrections] \" \" must not be empty");
+        refused(
+            "\"two words\" = \"x\"",
+            "[corrections] \"two words\" must be a single word",
+        );
+        refused(
+            "x = \"two words\"",
+            "[corrections] \"two words\" must be a single word",
+        );
+        refused(
+            "\" x\" = \"y\"",
+            "[corrections] \" x\" must be a single word",
+        );
+        refused(
+            "x = \"y\\t\"",
+            "[corrections] \"y\\t\" must be a single word",
+        );
+        refused(
+            "\"a\\u0000b\" = \"x\"",
+            "[corrections] \"a\\0b\" must not contain control characters",
+        );
+        refused(
+            "x = \"a\\u0007\"",
+            "[corrections] \"a\\u{7}\" must not contain control characters",
+        );
+        refused(
+            "x = \"a\\u007f\"",
+            "[corrections] \"a\\u{7f}\" must not contain control characters",
+        );
+
+        let (fits, long) = ("é".repeat(64), "é".repeat(65));
+        assert!(load(&format!("\"{fits}\" = \"{fits}\"")).is_ok());
+        let want = format!("[corrections] {long:?} must be at most 64 characters");
+        refused(&format!("\"{long}\" = \"x\""), &want);
+        refused(&format!("x = \"{long}\""), &want);
+
+        let many = |n: usize| {
+            (0..n)
+                .map(|i| format!("w{i} = \"v\"\n"))
+                .collect::<String>()
+        };
+        assert_eq!(load(&many(200)).unwrap().corrections.len(), 200);
+        refused(&many(201), "[corrections] has 201 entries; at most 200");
+
+        refused(
+            "OKPI = \"a\"\nokpi = \"b\"",
+            "[corrections] \"OKPI\" and \"okpi\" differ only in case",
+        );
+        refused(
+            "\"Été\" = \"a\"\n\"été\" = \"a\"",
+            "[corrections] \"Été\" and \"été\" differ only in case",
+        );
     }
 
     #[test]

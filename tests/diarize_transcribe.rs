@@ -18,7 +18,7 @@ use hark::config::Config;
 use hark::engine::{DecodeOptions, EngineError, ModelRef, Transcriber};
 use hark::jobs::JobManager;
 use hark::models::Registry;
-use hark::pipeline::{Segment, Transcription, Word};
+use hark::pipeline::{Segment, Transcription, Word, correct_segments};
 use hark::scheduler::{DeviceStatus, StatusReport};
 use hark::server::{AppState, router};
 use hark::vocabulary::VocabularyStore;
@@ -96,10 +96,13 @@ impl Transcriber for Eng {
         &self,
         _: &ModelRef,
         audio: &[f32],
-        _: &DecodeOptions,
+        opts: &DecodeOptions,
     ) -> Result<Transcription, EngineError> {
         self.samples.store(audio.len(), Ordering::SeqCst);
-        self.result.clone().map_err(EngineError::Run)
+        let mut out = self.result.clone().map_err(EngineError::Run)?;
+        // What WhisperEngine::run does after finalizing.
+        correct_segments(&mut out.segments, &opts.corrections);
+        Ok(out)
     }
 
     fn status(&self) -> StatusReport {
@@ -121,6 +124,7 @@ struct Opts {
     env: Vec<(&'static str, &'static str)>,
     engine: Result<Transcription, String>,
     aliases: Vec<(&'static str, &'static str)>,
+    corrections: Vec<(&'static str, &'static str)>,
     device: &'static str,
 }
 
@@ -133,6 +137,7 @@ impl Default for Opts {
             env: vec![("FAKE_TURNS", TURNS)],
             engine: Ok(canned()),
             aliases: Vec::new(),
+            corrections: Vec::new(),
             device: "cpu",
         }
     }
@@ -195,6 +200,9 @@ fn rig(tag: &str, o: Opts) -> Rig {
     cfg.diarization.device = o.device.into();
     for (k, v) in &o.aliases {
         cfg.aliases.insert(k.to_string(), v.to_string());
+    }
+    for (k, v) in &o.corrections {
+        cfg.corrections.insert(k.to_string(), v.to_string());
     }
     let registry = Arc::new(Registry::from_config(&cfg));
     let engine_samples = Arc::new(AtomicUsize::new(0));
@@ -310,6 +318,42 @@ async fn diarized_json_has_openai_shape_in_key_order() {
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0]["samples"], 64_000);
     assert_eq!(r.engine_samples.load(Ordering::SeqCst), 64_000);
+}
+
+#[tokio::test]
+async fn diarized_json_shows_the_corrected_word() {
+    let r = rig(
+        "fix",
+        Opts {
+            corrections: vec![("there", "OKAPI")],
+            ..Opts::default()
+        },
+    );
+    let (st, v) = post_json(
+        &r,
+        &[
+            M,
+            ("response_format", "diarized_json"),
+            ("x_vocabulary", "none"),
+        ],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["text"], "Hello OKAPI friend. How are you.");
+    let said: Vec<(&str, &str)> = v["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["speaker"].as_str().unwrap(), s["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("A", "Hello OKAPI"),
+            ("B", "friend."),
+            ("B", "How are you.")
+        ]
+    );
 }
 
 #[tokio::test]

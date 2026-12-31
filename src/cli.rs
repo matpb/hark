@@ -332,6 +332,7 @@ pub fn transcribe_local(cfg: &Config, a: &TranscribeArgs) -> anyhow::Result<Stri
         language: a.language.clone(),
         vocabulary,
         keywords,
+        corrections: cfg.correction_rules(),
         ..DecodeOptions::default()
     };
     let engine = WhisperEngine::from_config(cfg, &registry);
