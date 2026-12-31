@@ -217,7 +217,7 @@ enum Input {
     Path(String),
 }
 
-fn job_options(
+async fn job_options(
     state: &AppState,
     req: &ParsedRequest,
     raw_format: Option<&str>,
@@ -242,8 +242,17 @@ fn job_options(
         };
         return Err(engine_error(e, id));
     }
-    // The engine of a job is settled here, for all its chunks.
-    let (entry, _) = if !named && state.engine.alias_fallback(id, asked.id, language) {
+    // The engine of a job is settled here, for all its chunks. Asking may wait for the GPU.
+    let settled = !named && {
+        let (engine, id, model) = (state.engine.clone(), id.to_string(), asked.id);
+        let language = req.opts.language.clone();
+        tokio::task::spawn_blocking(move || {
+            engine.alias_fallback(&id, model, language.as_deref(), true)
+        })
+        .await
+        .map_err(internal)?
+    };
+    let (entry, _) = if settled {
         state.registry.fallback()
     } else {
         state.registry.resolve_installed(&req.model)
@@ -374,7 +383,7 @@ async fn submit_inner(state: &AppState, req: Request) -> Result<Value, ApiError>
     };
     let diarize = check_speakers(state, asked)?;
     let id = new_job_id().map_err(|e| job_error(e, ""))?;
-    let options = job_options(state, &parsed, raw_format.as_deref(), diarize, &id)?;
+    let options = job_options(state, &parsed, raw_format.as_deref(), diarize, &id).await?;
     let source = match input {
         Input::Path(raw) => {
             let roots = state.jobs.path_roots().to_vec();

@@ -4,9 +4,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,17 +15,18 @@ use serde_json::json;
 
 use crate::audio::SAMPLE_RATE;
 use crate::config::expand_tilde;
-use crate::engine::{EngineError, ModelRef, warmup_clip};
+use crate::engine::{EngineError, IS_DEFAULT, ModelRef, warmup_clip};
 use crate::models::{CatalogEntry, Registry};
-use crate::pipeline::{self, Segment, Word};
+use crate::pipeline::{self, Segment, Span, Word};
 use crate::scheduler::{Backend, ChunkFailure, ChunkOut, ChunkTask, LoadReport};
+use crate::server::strip_paths;
 
 /// Free GPU memory needed before the helper is started.
 pub const MIN_FREE_MIB: u64 = 3112;
 const PROTOCOL: u32 = 1;
 /// Copies of the warm-up clip decoded before a load is ready, long enough to compile the pipelines.
 const WARMUP_REPEATS: usize = 4;
-/// How often a pending run looks at its abort flag and its limits.
+/// How often a pending hello or run looks at its abort flag and its limits.
 const POLL: Duration = Duration::from_millis(10);
 /// How often an idle child is looked at.
 const IDLE_POLL: Duration = Duration::from_millis(100);
@@ -81,8 +82,8 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Timing {
         Timing {
-            hello: Duration::from_secs(60),
-            warmup: Duration::from_secs(60),
+            hello: Duration::from_secs(30),
+            warmup: Duration::from_secs(30),
             run_base: Duration::from_secs(4),
             run_per_audio: 0.1,
             cancel_grace: Duration::from_secs(3),
@@ -98,6 +99,10 @@ pub struct HelperConfig {
     pub timing: Timing,
     /// Free memory of that device in MiB; `None` when unknown.
     pub free_mib: Box<dyn Fn() -> Option<u64> + Send>,
+    /// Memory to leave free beyond `MIN_FREE_MIB`, for a default model that is not resident.
+    pub reserve_mib: Box<dyn Fn() -> u64 + Send>,
+    /// The catalog id of the default model; refusing it gives no advice to use the default.
+    pub default_model: Option<&'static str>,
     /// Extra environment of the child; tests steer their fake with it.
     pub env: Vec<(String, String)>,
 }
@@ -159,6 +164,19 @@ struct Job {
     abort: Arc<AtomicBool>,
 }
 
+/// What a run gets instead of an answer.
+enum RunError {
+    Chunk(ChunkFailure),
+    /// No child could be started for it.
+    Start(EngineError),
+}
+
+impl From<ChunkFailure> for RunError {
+    fn from(failure: ChunkFailure) -> RunError {
+        RunError::Chunk(failure)
+    }
+}
+
 enum Request {
     Load {
         model: ModelRef,
@@ -166,7 +184,7 @@ enum Request {
     },
     Run {
         job: Job,
-        reply: Sender<Result<Answer, ChunkFailure>>,
+        reply: Sender<Result<Answer, RunError>>,
     },
     Close {
         reply: Sender<()>,
@@ -179,12 +197,71 @@ struct Outgoing {
     done: Option<Sender<bool>>,
 }
 
+struct MemoryGate {
+    free_mib: Box<dyn Fn() -> Option<u64> + Send>,
+    reserve_mib: Box<dyn Fn() -> u64 + Send>,
+}
+
+/// The start error of the run over `span` of `audio`.
+struct StartError {
+    audio: Weak<Vec<f32>>,
+    span: Span,
+    error: EngineError,
+}
+
+impl StartError {
+    fn is_for(&self, audio: &Arc<Vec<f32>>, span: Span) -> bool {
+        std::ptr::eq(self.audio.as_ptr(), Arc::as_ptr(audio)) && self.span == span
+    }
+}
+
+/// What the backend and its supervisor both see.
+struct Shared {
+    helper: PathBuf,
+    has_device: bool,
+    default_model: Option<&'static str>,
+    /// Behind a lock so that a job submit can ask while the supervisor is busy.
+    gate: Mutex<MemoryGate>,
+    /// A child exists, loading or loaded.
+    child: AtomicBool,
+    /// Closes not served yet, a drop included; a start gives up while there is one.
+    closing: AtomicUsize,
+    failed_starts: AtomicU64,
+    /// Kept until the engine takes them or a start succeeds.
+    start_errors: Mutex<Vec<StartError>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Shared {
+    /// `(need, free)` in MiB when the gate refuses a child; `None` also when free memory is unknown.
+    fn short_of_memory(&self) -> Option<(u64, u64)> {
+        let gate = lock(&self.gate);
+        // Free first: asking waits for a whisper load, after which the reserve is gone.
+        let free = (gate.free_mib)()?;
+        let need = MIN_FREE_MIB.saturating_add((gate.reserve_mib)());
+        (free < need).then_some((need, free))
+    }
+}
+
+/// Marks that a child exists for as long as its session does.
+struct Live(Arc<Shared>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.child.store(false, Ordering::SeqCst);
+    }
+}
+
 struct Session {
     child: Child,
     /// Dropping it closes the child's stdin.
     stdin: Sender<Outgoing>,
     /// Stdout lines; `None` is end of file.
     lines: Receiver<Option<String>>,
+    _live: Live,
 }
 
 impl Session {
@@ -245,8 +322,17 @@ fn each_line(from: impl Read, mut line: impl FnMut(String) -> bool) {
     }
 }
 
+/// What the supervisor needs to start a child and run it.
+struct ChildConfig {
+    helper: PathBuf,
+    device: Option<String>,
+    timing: Timing,
+    env: Vec<(String, String)>,
+}
+
 struct Supervisor {
-    config: HelperConfig,
+    config: ChildConfig,
+    shared: Arc<Shared>,
     session: Option<Session>,
     model: Option<ModelRef>,
     /// Never reused, across children too.
@@ -274,7 +360,11 @@ impl Supervisor {
             match request {
                 Request::Load { model, reply } => {
                     self.close();
-                    let started = self.start(&model);
+                    let started = self.start(&model, &AtomicBool::new(false)).map_err(|e| {
+                        e.unwrap_or_else(|| {
+                            EngineError::Load(format!("{}: the load was stopped", model.id))
+                        })
+                    });
                     self.model = Some(model);
                     let _ = reply.send(started);
                 }
@@ -283,6 +373,7 @@ impl Supervisor {
                 }
                 Request::Close { reply } => {
                     self.close();
+                    self.shared.closing.fetch_sub(1, Ordering::SeqCst);
                     let _ = reply.send(());
                 }
             }
@@ -305,32 +396,54 @@ impl Supervisor {
         }
     }
 
-    /// Spawns a child for `model`, waits for its hello and warms it up. Only this thread spawns:
-    /// the child's PR_SET_PDEATHSIG fires when the spawning thread exits.
-    fn start(&mut self, model: &ModelRef) -> Result<(), EngineError> {
-        let load = |m: String| EngineError::Load(format!("{}: {m}", model.id));
+    /// True when `abort` is set or a close is waiting.
+    fn stopped(&self, abort: &AtomicBool) -> bool {
+        abort.load(Ordering::SeqCst) || self.shared.closing.load(Ordering::SeqCst) > 0
+    }
+
+    /// Starts a child for `model` and keeps count of the outcome. `Err(None)` when `abort` or a
+    /// close stopped it, which is no failure.
+    fn start(&mut self, model: &ModelRef, abort: &AtomicBool) -> Result<(), Option<EngineError>> {
+        let started = self.spawn(model, abort);
+        match &started {
+            Ok(()) => lock(&self.shared.start_errors).clear(),
+            Err(Some(_)) => {
+                self.shared.failed_starts.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(None) => {}
+        }
+        started
+    }
+
+    /// Spawns a child, waits for its hello and warms it up. Only this thread spawns: the child's
+    /// PR_SET_PDEATHSIG fires when the spawning thread exits.
+    fn spawn(&mut self, model: &ModelRef, abort: &AtomicBool) -> Result<(), Option<EngineError>> {
+        if self.stopped(abort) {
+            return Err(None);
+        }
+        let load = |m: String| Some(EngineError::Load(format!("{}: {m}", model.id)));
         let Some(device) = self.config.device.clone() else {
             return Err(load(
                 "the asr helper needs a GPU and hark runs on the CPU".into(),
             ));
         };
         if !self.config.helper.is_file() {
-            return Err(load(format!(
-                "the asr helper is not at {}",
-                self.config.helper.display()
-            )));
+            tracing::warn!(path = %self.config.helper.display(), "the asr helper is not installed");
+            return Err(load("the asr helper is not installed".into()));
         }
         if !model.path.is_file() {
             return Err(load("the model file is not installed".into()));
         }
-        if let Some(free_mib) = (self.config.free_mib)()
-            && free_mib < MIN_FREE_MIB
-        {
-            return Err(EngineError::NoGpuMemory {
-                model: model.id.to_string(),
-                need_mib: MIN_FREE_MIB,
+        if let Some((need_mib, free_mib)) = self.shared.short_of_memory() {
+            let mark = match self.shared.default_model {
+                Some(id) if id == model.id => IS_DEFAULT,
+                _ => "",
+            };
+            return Err(Some(EngineError::NoGpuMemory {
+                model: format!("{}{mark}", model.id),
+                need_mib,
                 free_mib,
-            });
+            }));
         }
         let mut command = Command::new(&self.config.helper);
         command
@@ -353,9 +466,12 @@ impl Supervisor {
                 });
             }
         }
-        let mut child = command
-            .spawn()
-            .map_err(|e| load(format!("cannot start the asr helper: {e}")))?;
+        let mut child = command.spawn().map_err(|e| {
+            let helper = self.config.helper.display();
+            tracing::warn!(path = %helper, error = %e, "cannot start the asr helper");
+            load(format!("cannot start the asr helper: {e}"))
+        })?;
+        self.shared.child.store(true, Ordering::SeqCst);
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -386,35 +502,49 @@ impl Supervisor {
             child,
             stdin: stdin_tx,
             lines,
+            _live: Live(self.shared.clone()),
         };
         let hello = match threads {
-            Ok(_) => self.hello(&session, &device),
-            Err(e) => Err(format!("cannot start thread: {e}")),
+            Ok(_) => self.hello(&session, &device, abort),
+            Err(e) => Err(Some(format!("cannot start thread: {e}"))),
         };
-        match hello.and_then(|()| self.warm_up(&session)) {
+        match hello.and_then(|()| self.warm_up(&session, abort)) {
             Ok(()) => {
                 self.session = Some(session);
                 Ok(())
             }
-            Err(message) => {
+            Err(why) => {
                 session.kill();
-                Err(load(message))
+                Err(why.and_then(load))
             }
         }
     }
 
-    fn hello(&self, session: &Session, device: &str) -> Result<(), String> {
+    /// `Err(None)` when the start was stopped.
+    fn hello(
+        &self,
+        session: &Session,
+        device: &str,
+        abort: &AtomicBool,
+    ) -> Result<(), Option<String>> {
         let limit = self.config.timing.hello;
-        let line = match session.lines.recv_timeout(limit) {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(RecvTimeoutError::Disconnected) => {
-                return Err("the asr helper exited before its hello".into());
+        let deadline = Instant::now() + limit;
+        let line = loop {
+            if self.stopped(abort) {
+                return Err(None);
             }
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(format!(
-                    "the asr helper sent no hello within {} s",
-                    limit.as_secs_f64()
-                ));
+            match session.lines.recv_timeout(POLL) {
+                Ok(Some(line)) => break line,
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Some("the asr helper exited before its hello".into()));
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    return Err(Some(format!(
+                        "the asr helper sent no hello within {} s",
+                        limit.as_secs_f64()
+                    )));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
             }
         };
         match serde_json::from_str::<Line>(&line) {
@@ -432,14 +562,15 @@ impl Supervisor {
                     Ok(())
                 }
             }
-            Ok(Line::Error { code, message, .. }) => Err(format!("{code}: {message}")),
+            Ok(Line::Error { code, message, .. }) => Err(child_error(&code, &message)),
             _ => Err("the asr helper sent an unreadable hello".into()),
         }
+        .map_err(Some)
     }
 
     /// One run before the child counts as loaded: with an empty driver shader cache the first
     /// long clip takes seconds to compile pipelines.
-    fn warm_up(&mut self, session: &Session) -> Result<(), String> {
+    fn warm_up(&mut self, session: &Session, abort: &AtomicBool) -> Result<(), Option<String>> {
         let clip = warmup_clip().repeat(WARMUP_REPEATS);
         let job = Job {
             pcm: pcm_bytes(&clip),
@@ -449,9 +580,11 @@ impl Supervisor {
         };
         let id = self.take_id();
         let timing = &self.config.timing;
-        let failed = |why: String| format!("the warm-up run failed: {why}");
-        match exchange(session, id, job, timing, timing.warmup) {
+        let failed = |why: String| Some(format!("the warm-up run failed: {why}"));
+        let stop = || self.stopped(abort);
+        match exchange(session, id, job, timing, timing.warmup, &stop) {
             Ok(Ok(_)) => Ok(()),
+            _ if stop() => Err(None),
             Ok(Err(ChunkFailure::Failed(why))) => Err(failed(why)),
             Ok(Err(_)) => Err(failed("no answer".into())),
             Err(broken) => Err(failed(broken.why)),
@@ -464,32 +597,34 @@ impl Supervisor {
         id
     }
 
-    fn run(&mut self, job: Job) -> Result<Answer, ChunkFailure> {
+    fn run(&mut self, job: Job) -> Result<Answer, RunError> {
         self.drop_spoiled();
         if self.session.is_none() {
             let model = self
                 .model
                 .clone()
                 .ok_or_else(|| ChunkFailure::Transient("no asr helper is loaded".into()))?;
-            self.start(&model)
-                .map_err(|e| ChunkFailure::Transient(e.to_string()))?;
+            self.start(&model, &job.abort).map_err(|e| match e {
+                Some(e) => RunError::Start(e),
+                None => RunError::Chunk(ChunkFailure::Aborted),
+            })?;
         }
         let Some(session) = self.session.take() else {
-            return Err(ChunkFailure::Transient("no asr helper is running".into()));
+            return Err(ChunkFailure::Transient("no asr helper is running".into()).into());
         };
         let id = self.take_id();
         let timing = &self.config.timing;
         let secs = job.samples as f64 / f64::from(SAMPLE_RATE);
         let limit = timing.run_base + Duration::from_secs_f64(secs * timing.run_per_audio);
-        match exchange(&session, id, job, timing, limit) {
+        match exchange(&session, id, job, timing, limit, &|| false) {
             Ok(answer) => {
                 self.session = Some(session);
-                answer
+                Ok(answer?)
             }
             Err(Broken { why, reply }) => {
                 tracing::warn!(reason = %why, "asr helper killed");
                 session.kill();
-                Err(reply)
+                Err(reply.into())
             }
         }
     }
@@ -510,13 +645,21 @@ impl Broken {
     }
 }
 
-/// One run on a live child.
+/// The child's error text without file paths; the raw text goes to the log only.
+fn child_error(code: &str, message: &str) -> String {
+    let raw = format!("{code}: {message}");
+    tracing::warn!(detail = %raw, "the asr helper reported an error");
+    strip_paths(&raw)
+}
+
+/// One run on a live child; given up without a cancel once `stop` is true.
 fn exchange(
     session: &Session,
     id: u64,
     job: Job,
     timing: &Timing,
     limit: Duration,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Result<Answer, ChunkFailure>, Broken> {
     let gone = || Broken::new("the asr helper stopped reading");
     let header = json!({"op": "run", "id": id, "samples": job.samples, "language": job.language});
@@ -556,7 +699,7 @@ fn exchange(
                     code,
                     message,
                 }) if got == id => {
-                    break Err(ChunkFailure::Failed(format!("{code}: {message}")));
+                    break Err(ChunkFailure::Failed(child_error(&code, &message)));
                 }
                 _ => {
                     return Err(Broken::new(
@@ -593,6 +736,9 @@ fn exchange(
         if Instant::now() >= deadline {
             return Err(Broken::new("the asr helper passed the deadline of a run"));
         }
+        if stop() {
+            return Err(Broken::new("the start of the asr helper was stopped"));
+        }
     };
     // A child that answered without taking the audio cannot be trusted with the next run.
     if !wrote && written.recv_timeout(WRITE_GRACE) != Ok(true) {
@@ -611,13 +757,33 @@ fn exchange(
 pub struct HelperBackend {
     tx: Option<Sender<Request>>,
     thread: Option<JoinHandle<()>>,
+    shared: Arc<Shared>,
 }
 
 impl HelperBackend {
     pub fn new(config: HelperConfig) -> HelperBackend {
         let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            helper: config.helper.clone(),
+            has_device: config.device.is_some(),
+            default_model: config.default_model,
+            gate: Mutex::new(MemoryGate {
+                free_mib: config.free_mib,
+                reserve_mib: config.reserve_mib,
+            }),
+            child: AtomicBool::new(false),
+            closing: AtomicUsize::new(0),
+            failed_starts: AtomicU64::new(0),
+            start_errors: Mutex::default(),
+        });
         let supervisor = Supervisor {
-            config,
+            config: ChildConfig {
+                helper: config.helper,
+                device: config.device,
+                timing: config.timing,
+                env: config.env,
+            },
+            shared: shared.clone(),
             session: None,
             model: None,
             next_id: 1,
@@ -629,15 +795,53 @@ impl HelperBackend {
         HelperBackend {
             tx: Some(tx),
             thread: Some(thread),
+            shared,
         }
+    }
+
+    /// Starts that failed so far.
+    pub(crate) fn failed_starts(&self) -> u64 {
+        self.shared.failed_starts.load(Ordering::SeqCst)
+    }
+
+    /// True when no child could be started for `entry` whatever the memory.
+    pub(crate) fn cannot_run(&self, registry: &Registry, entry: &CatalogEntry) -> bool {
+        !self.shared.has_device || !missing_files(&self.shared.helper, registry, entry).is_empty()
+    }
+
+    /// True when there is no child and the memory gate would refuse one.
+    pub(crate) fn no_room(&self) -> bool {
+        !self.shared.child.load(Ordering::SeqCst) && self.shared.short_of_memory().is_some()
+    }
+
+    /// The start error that made the run over `span` of `audio` fail, once.
+    pub(crate) fn take_start_error(
+        &self,
+        audio: &Arc<Vec<f32>>,
+        span: Span,
+    ) -> Option<EngineError> {
+        let mut errors = lock(&self.shared.start_errors);
+        let i = errors.iter().position(|e| e.is_for(audio, span))?;
+        Some(errors.swap_remove(i).error)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_mib(&self) -> u64 {
+        (lock(&self.shared.gate).reserve_mib)()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_model(&self) -> Option<&'static str> {
+        self.shared.default_model
     }
 
     fn send(&self, request: Request) -> bool {
         self.tx.as_ref().is_some_and(|tx| tx.send(request).is_ok())
     }
 
-    /// Ends the child, if any, and returns once it is reaped.
+    /// Ends the child, if any, and returns once it is reaped; a start in progress is stopped.
     pub fn close(&self) {
+        self.shared.closing.fetch_add(1, Ordering::SeqCst);
         let (reply, done) = mpsc::channel();
         if self.send(Request::Close { reply }) {
             let _ = done.recv();
@@ -647,6 +851,7 @@ impl HelperBackend {
 
 impl Drop for HelperBackend {
     fn drop(&mut self) {
+        self.shared.closing.fetch_add(1, Ordering::SeqCst);
         drop(self.tx.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -760,6 +965,9 @@ impl Backend for HelperBackend {
             abort: flag.clone(),
         };
         let gone = || ChunkFailure::Transient("the asr helper supervisor is gone".into());
+        // An earlier attempt's error is stale, and so is one whose audio is gone.
+        lock(&self.shared.start_errors)
+            .retain(|e| e.audio.strong_count() > 0 && !e.is_for(&task.audio, task.span));
         let (reply, answered) = mpsc::channel();
         if !self.send(Request::Run { job, reply }) {
             return Err(gone());
@@ -769,7 +977,17 @@ impl Backend for HelperBackend {
                 flag.store(true, Ordering::SeqCst);
             }
             match answered.recv_timeout(POLL) {
-                Ok(answer) => break answer?,
+                Ok(Ok(answer)) => break answer,
+                Ok(Err(RunError::Chunk(failure))) => return Err(failure),
+                Ok(Err(RunError::Start(error))) => {
+                    let why = error.to_string();
+                    lock(&self.shared.start_errors).push(StartError {
+                        audio: Arc::downgrade(&task.audio),
+                        span: task.span,
+                        error,
+                    });
+                    return Err(ChunkFailure::Transient(why));
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(gone()),
             }
@@ -790,5 +1008,167 @@ impl Backend for HelperBackend {
             segments,
             detected: None,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    const FAKE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake-asr-helper.py"
+    );
+
+    fn scratch(tag: &str) -> (PathBuf, ModelRef) {
+        let dir = std::env::temp_dir().join(format!("hark-helper-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cohere.gguf");
+        std::fs::write(&path, b"x").unwrap();
+        let model = ModelRef {
+            id: "cohere-transcribe-2",
+            path,
+        };
+        (dir, model)
+    }
+
+    fn config(helper: &str, env: Vec<(String, String)>) -> HelperConfig {
+        HelperConfig {
+            helper: helper.into(),
+            device: Some("cpu".into()),
+            timing: Timing::default(),
+            free_mib: Box::new(|| None),
+            reserve_mib: Box::new(|| 0),
+            default_model: None,
+            env,
+        }
+    }
+
+    #[test]
+    fn dropping_the_backend_stops_a_load() {
+        let (dir, model) = scratch("drop");
+        let env = vec![
+            ("FAKE_ASR_DIR".to_string(), dir.display().to_string()),
+            ("FAKE_ASR_HELLO".to_string(), "silent".to_string()),
+        ];
+        let backend = HelperBackend::new(config(FAKE, env));
+        // Sent without waiting: `load` would borrow the backend until it is done.
+        let (reply, loaded) = mpsc::channel();
+        assert!(backend.send(Request::Load { model, reply }));
+        let starts = dir.join("starts.jsonl");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !std::fs::read_to_string(&starts).is_ok_and(|s| s.ends_with('\n')) {
+            assert!(Instant::now() < deadline, "no child");
+            std::thread::sleep(POLL);
+        }
+        let start: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&starts).unwrap()).unwrap();
+        let started = Instant::now();
+        drop(backend);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!std::path::Path::new(&format!("/proc/{}", start["pid"])).exists());
+        assert!(matches!(loaded.try_recv(), Ok(Err(EngineError::Load(_)))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_error_is_kept_for_its_run_until_a_start_succeeds() {
+        let (dir, model) = scratch("starterror");
+        let env = vec![
+            ("FAKE_ASR_DIR".to_string(), dir.display().to_string()),
+            ("FAKE_ASR_PLAN".to_string(), "crash,ok".to_string()),
+        ];
+        let free = Arc::new(AtomicU64::new(1 << 20));
+        let mut helper = config(FAKE, env);
+        let asked = free.clone();
+        helper.free_mib = Box::new(move || Some(asked.load(Ordering::SeqCst)));
+        let backend = HelperBackend::new(helper);
+        backend.load(&model, 1).unwrap();
+        let task = |span: Span| ChunkTask {
+            audio: Arc::new(vec![0.0; 32_000]),
+            span,
+            pieces: Arc::default(),
+            opts: Arc::default(),
+            language: None,
+        };
+        let span = Span {
+            start: 0,
+            end: 32_000,
+        };
+        let other = Span {
+            start: 16_000,
+            end: 32_000,
+        };
+        let run = |task: &ChunkTask| backend.run(0, task, &AtomicBool::new(false));
+        let first = task(span);
+        assert!(matches!(run(&first), Err(ChunkFailure::Transient(_))));
+        free.store(100, Ordering::SeqCst);
+        assert!(matches!(run(&first), Err(ChunkFailure::Transient(_))));
+        let another = task(span);
+        assert!(backend.take_start_error(&another.audio, span).is_none());
+        assert!(backend.take_start_error(&first.audio, other).is_none());
+        assert!(matches!(
+            backend.take_start_error(&first.audio, span),
+            Some(EngineError::NoGpuMemory { free_mib: 100, .. })
+        ));
+        assert!(backend.take_start_error(&first.audio, span).is_none());
+        assert!(matches!(run(&first), Err(ChunkFailure::Transient(_))));
+        free.store(1 << 20, Ordering::SeqCst);
+        assert!(run(&another).is_ok());
+        assert!(backend.take_start_error(&first.audio, span).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_missing_helper_is_logged_with_its_path() {
+        let (dir, model) = scratch("path");
+        let backend = HelperBackend::new(config("/nonexistent/asr-helper", Vec::new()));
+        let mut supervisor = Supervisor {
+            config: ChildConfig {
+                helper: "/nonexistent/asr-helper".into(),
+                device: Some("cpu".into()),
+                timing: Timing::default(),
+                env: Vec::new(),
+            },
+            shared: backend.shared.clone(),
+            session: None,
+            model: None,
+            next_id: 1,
+        };
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let started = tracing::subscriber::with_default(subscriber, || {
+            supervisor.start(&model, &AtomicBool::new(false))
+        });
+        let error = started.unwrap_err().expect("a failure").to_string();
+        assert!(!error.contains('/'), "{error}");
+        let log = String::from_utf8(lock(&log.0).clone()).unwrap();
+        assert!(
+            log.lines()
+                .any(|l| l.contains(" WARN ") && l.contains("path=/nonexistent/asr-helper")),
+            "{log}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

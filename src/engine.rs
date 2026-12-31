@@ -74,14 +74,26 @@ pub enum EngineError {
     },
     #[error("keywords and prompt need {needed} prompt tokens; the model keeps at most {limit}")]
     KeywordsTooLong { needed: usize, limit: usize },
-    #[error(
-        "not enough free GPU memory to load {model} beside the default model: needs about {need_mib} MiB, {free_mib} MiB free; try again later or use the default model"
-    )]
+    #[error("{}", no_gpu_memory_text(.model, *.need_mib, *.free_mib))]
     NoGpuMemory {
         model: String,
         need_mib: u64,
         free_mib: u64,
     },
+}
+
+/// Ends `NoGpuMemory::model` when the refused model is the default itself.
+pub(crate) const IS_DEFAULT: &str = " (the default model)";
+
+fn no_gpu_memory_text(model: &str, need_mib: u64, free_mib: u64) -> String {
+    let (beside, instead) = if model.ends_with(IS_DEFAULT) {
+        ("", "")
+    } else {
+        (" beside the default model", " or use the default model")
+    };
+    format!(
+        "not enough free GPU memory to load {model}{beside}: needs about {need_mib} MiB, {free_mib} MiB free; try again later{instead}"
+    )
 }
 
 /// One transcription request as the scheduler sees it.
@@ -167,6 +179,8 @@ impl Breaker {
 struct Fallbacks {
     counts: FallbackStatus,
     breaker: Breaker,
+    /// The helper's failed starts at the last load failure the breaker took.
+    failed_starts: u64,
 }
 
 fn is_cohere(id: &str) -> bool {
@@ -271,7 +285,14 @@ pub trait Transcriber: Send + Sync + 'static {
     }
 
     /// True when a request for `model` made through an alias goes to whisper before any decoding.
-    fn alias_fallback(&self, _request_id: &str, model: &str, language: Option<&str>) -> bool {
+    /// `settle` is for a job, which cannot change engine later: it also asks whether `model` can run.
+    fn alias_fallback(
+        &self,
+        _request_id: &str,
+        model: &str,
+        language: Option<&str>,
+        _settle: bool,
+    ) -> bool {
         lacks_language(model, language)
     }
 
@@ -476,6 +497,17 @@ struct DeviceShared {
     primary_resident: AtomicBool,
     /// What the primary took at its last GPU load.
     primary_need_mib: AtomicU64,
+}
+
+impl DeviceShared {
+    /// What the primary still has to take before it is resident.
+    fn primary_missing_mib(&self) -> u64 {
+        if self.primary_resident.load(Ordering::SeqCst) {
+            0
+        } else {
+            self.primary_need_mib.load(Ordering::SeqCst)
+        }
+    }
 }
 
 /// One guest model counted in `DeviceShared::guests` for as long as it lives.
@@ -1269,8 +1301,8 @@ impl Backend for WhisperBackend {
     }
 }
 
-/// whisper.cpp inference. With the default model pinned, `sched` only ever sees it and `guests`
-/// runs every other model beside it.
+/// whisper.cpp inference. With a whisper default pinned, `sched` only ever sees it and `guests`
+/// runs every other whisper model beside it.
 pub struct WhisperEngine<B: Backend = WhisperBackend> {
     pick: DevicePick,
     sched: Scheduler<B>,
@@ -1304,7 +1336,17 @@ enum Sched<'a, B: Backend> {
     Cohere(&'a Scheduler<HelperBackend>),
 }
 
-fn helper_backend(pick: &DevicePick) -> HelperBackend {
+/// True when the pinned default is a whisper model: only then do guests run beside it.
+fn pins_whisper(pinned_id: Option<&str>) -> bool {
+    pinned_id.is_some_and(|id| !is_cohere(id))
+}
+
+/// `reserve` is the whisper backends' shared state when a whisper default is pinned.
+fn helper_backend(
+    pick: &DevicePick,
+    default_model: Option<&'static str>,
+    reserve: Option<Arc<DeviceShared>>,
+) -> HelperBackend {
     let (device, index) = match pick {
         DevicePick::Gpu { index, name } => (Some(name.clone()), Some(*index)),
         DevicePick::Cpu => (None, None),
@@ -1317,6 +1359,12 @@ fn helper_backend(pick: &DevicePick) -> HelperBackend {
             let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
             index.and_then(device_free_mib)
         }),
+        reserve_mib: Box::new(move || {
+            reserve
+                .as_deref()
+                .map_or(0, DeviceShared::primary_missing_mib)
+        }),
+        default_model,
         env: Vec::new(),
     })
 }
@@ -1332,8 +1380,6 @@ struct DefaultModel {
     id: Option<&'static str>,
     /// Kept resident beside the other models.
     pinned: bool,
-    /// A Cohere model: every whisper model then runs on the guests scheduler.
-    cohere: bool,
 }
 
 impl WhisperEngine {
@@ -1380,14 +1426,16 @@ impl WhisperEngine {
             WhisperBackend::new(pick.clone(), cpu_threads, prompt_style, word_timestamps);
         backend.warm_model = default.id;
         let pinned_id = default.id.filter(|_| default.pinned);
-        let guests = (pinned_id.is_some() || default.cohere)
-            .then(|| Scheduler::new(backend.guest(), sched_cfg));
+        let whisper_pinned = pins_whisper(pinned_id);
+        let guests = whisper_pinned.then(|| Scheduler::new(backend.guest(), sched_cfg));
+        let reserve = whisper_pinned.then(|| backend.shared.clone());
         let helper = cfg!(target_os = "linux").then(|| {
             let cfg = SchedulerConfig {
                 states: 1,
                 ..sched_cfg
             };
-            CohereSched(Scheduler::new(helper_backend(&pick), cfg))
+            let helper = helper_backend(&pick, default.id, reserve);
+            CohereSched(Scheduler::new(helper, cfg))
         });
         WhisperEngine {
             pick,
@@ -1419,7 +1467,6 @@ impl WhisperEngine {
             tracing::warn!(error = %e, "engine.default_model does not resolve; running unpinned");
         }
         let default = DefaultModel {
-            cohere: default.as_ref().is_ok_and(|e| e.family == Family::Cohere),
             id: default.ok().map(|e| e.id),
             pinned: cfg.engine.pin_default_model,
         };
@@ -1511,7 +1558,8 @@ impl<B: Backend> WhisperEngine<B> {
         self
     }
 
-    /// Like `with_backend`, with `pinned_id` held by `primary` and every other model by `guests`.
+    /// Like `with_backend`, with `pinned_id` held by `primary` and every other model by `guests`;
+    /// a Cohere `pinned_id` takes no guests, as in `from_config`.
     pub fn with_backends(
         primary: B,
         guests: B,
@@ -1519,7 +1567,7 @@ impl<B: Backend> WhisperEngine<B> {
         sched_cfg: SchedulerConfig,
     ) -> WhisperEngine<B> {
         WhisperEngine {
-            guests: Some(Scheduler::new(guests, sched_cfg)),
+            guests: pins_whisper(Some(pinned_id)).then(|| Scheduler::new(guests, sched_cfg)),
             pinned_id: Some(pinned_id),
             ..Self::with_backend(primary, sched_cfg)
         }
@@ -1560,7 +1608,16 @@ impl<B: Backend> WhisperEngine<B> {
 
     fn run_chunk(&self, req: ChunkRequest) -> Result<ChunkDone, EngineError> {
         match self.sched_for(req.model.id) {
-            Sched::Cohere(sched) => sched.run_chunk(req),
+            Sched::Cohere(sched) => {
+                let (audio, span) = (req.task.audio.clone(), req.task.span);
+                sched.run_chunk(req).map_err(|e| match e {
+                    // A run that failed for want of a child keeps the type of the refused start.
+                    EngineError::Run(_) => {
+                        sched.backend().take_start_error(&audio, span).unwrap_or(e)
+                    }
+                    other => other,
+                })
+            }
             Sched::Whisper(sched) => {
                 let done = sched.run_chunk(req);
                 if !std::ptr::eq(sched, &self.sched) {
@@ -1583,7 +1640,17 @@ impl<B: Backend> WhisperEngine<B> {
         self.fallbacks.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Feeds the breaker when `e` is a failure of the helper.
+    /// Why a job submitted now could not run on the helper.
+    fn helper_unfit(&self, id: &str) -> Option<Reason> {
+        let helper = self.helper.as_ref()?.0.backend();
+        if helper.cannot_run(self.registry.as_ref()?, catalog_entry(id)?) {
+            return Some(Reason::Unavailable);
+        }
+        helper.no_room().then_some(Reason::NoMemory)
+    }
+
+    /// Feeds the breaker when `e` is a failure of the helper; a failed load counts once, however
+    /// many requests it failed.
     fn note_helper_failure(&self, e: &EngineError) -> Option<Reason> {
         let reason = match e {
             EngineError::NoGpuMemory { .. } => Reason::NoMemory,
@@ -1592,7 +1659,16 @@ impl<B: Backend> WhisperEngine<B> {
             _ => return None,
         };
         let now = (self.clock)();
-        self.fallbacks_lock().breaker.record_failure(now);
+        let mut state = self.fallbacks_lock();
+        let starts = self
+            .helper
+            .as_ref()
+            .map_or(0, |h| h.0.backend().failed_starts());
+        if matches!(reason, Reason::Failed)
+            || std::mem::replace(&mut state.failed_starts, starts) != starts
+        {
+            state.breaker.record_failure(now);
+        }
         Some(reason)
     }
 
@@ -1785,7 +1861,13 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
         }
     }
 
-    fn alias_fallback(&self, request_id: &str, model: &str, language: Option<&str>) -> bool {
+    fn alias_fallback(
+        &self,
+        request_id: &str,
+        model: &str,
+        language: Option<&str>,
+        settle: bool,
+    ) -> bool {
         if !is_cohere(model) {
             return false;
         }
@@ -1794,6 +1876,8 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
             Reason::Language
         } else if self.fallbacks_lock().breaker.is_open(now) {
             Reason::Breaker
+        } else if let Some(unfit) = settle.then(|| self.helper_unfit(model)).flatten() {
+            unfit
         } else {
             return false;
         };
@@ -1914,7 +1998,7 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
                     language: l.to_string(),
                 });
             }
-        } else if self.alias_fallback(&req.id, req.model.id, language) {
+        } else if self.alias_fallback(&req.id, req.model.id, language, false) {
             return self.run_fallback(req);
         }
         let done = self.run_model(req);
@@ -3305,6 +3389,8 @@ mod pinned_tests {
             device: Some("cpu".into()),
             timing: Timing::default(),
             free_mib: Box::new(|| None),
+            reserve_mib: Box::new(|| 0),
+            default_model: None,
             env: Vec::new(),
         });
         let cfg = SchedulerConfig {
@@ -3321,7 +3407,7 @@ mod pinned_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_cohere_default_keeps_the_helper_while_whisper_guests_idle_out() {
+    fn a_cohere_default_keeps_the_helper_while_whisper_idles_out() {
         let cfg = SchedulerConfig {
             states: 1,
             max_interactive_waiting: 8,
@@ -3333,18 +3419,25 @@ mod pinned_tests {
             cfg,
         );
         let (e, cohere) = with_fake_helper(e, "pin");
-        e.configure_residency(2, Some(Duration::from_millis(100)));
+        assert!(e.guests.is_none());
+        // The reference: what an unpinned engine does with whisper under the same limits.
+        let unpinned = WhisperEngine::with_backend(Fake::default(), cfg);
+        for engine in [&e, &unpinned] {
+            engine.configure_residency(2, Some(Duration::from_millis(100)));
+        }
         e.preload(&cohere).unwrap();
-        say(&e, "base").unwrap();
-        assert!(
-            guest_backend(&e)
-                .events()
-                .contains(&"load base".to_string())
-        );
+        for engine in [&e, &unpinned] {
+            say(engine, "base").unwrap();
+        }
         until_resident(&e, &[entry("cohere-transcribe-2")]);
+        until_resident(&unpinned, &[]);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(resident(&e), [entry("cohere-transcribe-2")]);
-        assert_eq!(e.sched.backend().events(), Vec::<String>::new());
+        assert_eq!(e.sched.backend().events()[0], "load base");
+        assert_eq!(
+            e.sched.backend().events(),
+            unpinned.sched.backend().events()
+        );
         assert!(!e.status().degraded);
     }
 
@@ -3386,10 +3479,10 @@ mod pinned_tests {
             (
                 "cohere-transcribe-2",
                 true,
-                true,
+                false,
                 Some("cohere-transcribe-2"),
             ),
-            ("cohere-transcribe-2", false, true, None),
+            ("cohere-transcribe-2", false, false, None),
             ("large-v3-turbo", true, true, Some("large-v3-turbo")),
             ("large-v3-turbo", false, false, None),
         ] {
@@ -3402,6 +3495,36 @@ mod pinned_tests {
             let need = &e.sched.backend().shared.primary_need_mib;
             assert_eq!(need.load(Ordering::SeqCst), 0, "{default} {pin}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_helper_is_told_the_default_and_what_a_pinned_whisper_still_needs() {
+        let dir = std::env::temp_dir().join(format!("hark-engine-{}-reserve", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ggml-large-v3-turbo.bin"), b"x").unwrap();
+        let mut cfg = Config::default();
+        cfg.engine.device = Device::Cpu;
+        cfg.engine.states = 2;
+        cfg.vad.enabled = false;
+        let registry = Registry::new(vec![dir.clone()], Default::default());
+        for (default, pin, reserve) in [
+            ("large-v3-turbo", true, 2000),
+            ("large-v3-turbo", false, 0),
+            ("cohere-transcribe-2", true, 0),
+            ("cohere-transcribe-2", false, 0),
+        ] {
+            cfg.engine.default_model = default.into();
+            cfg.engine.pin_default_model = pin;
+            let e = WhisperEngine::from_config(&cfg, &registry);
+            let helper = e.helper.as_ref().unwrap().0.backend();
+            assert_eq!(helper.default_model(), Some(default));
+            assert_eq!(helper.reserve_mib(), reserve, "{default} {pin}");
+            let shared = &e.sched.backend().shared;
+            shared.primary_resident.store(true, Ordering::SeqCst);
+            assert_eq!(helper.reserve_mib(), 0, "{default} {pin}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

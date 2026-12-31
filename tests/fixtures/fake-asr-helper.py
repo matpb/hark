@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake asr-helper (protocol 1) for tests, steered by FAKE_ASR_* env vars; FAKE_ASR_PLAN lists one behaviour per run after each child's warm-up."""
+"""Fake asr-helper (protocol 1) for tests, steered by FAKE_ASR_* env vars; FAKE_ASR_PLAN lists one behaviour per run after each child's warm-up, FAKE_ASR_HELLO_PLAN and FAKE_ASR_WARMUP one per child."""
 import json
 import os
 import struct
@@ -36,6 +36,15 @@ def behaviour():
         with open(path, "w") as f:
             f.write(str(n + 1))
     return plan[min(n, len(plan) - 1)]
+
+
+def per_child(plan):
+    """The entry of a comma list for this child, by the number of starts so far."""
+    kinds = plan.split(",")
+    if len(kinds) == 1:
+        return kinds[0]
+    with open(os.path.join(state, "starts.jsonl")) as f:
+        return kinds[min(len(f.readlines()), len(kinds)) - 1]
 
 
 def forever():
@@ -81,8 +90,17 @@ def error(run, code, message):
 
 def hello():
     kind = os.environ.get("FAKE_ASR_HELLO", "ok")
+    plan = os.environ.get("FAKE_ASR_HELLO_PLAN")
+    if plan:
+        kind = per_child(plan)
+    if kind == "held":
+        # Fails once the test creates the release file.
+        while not os.path.exists(os.path.join(state, "release")):
+            time.sleep(0.01)
+        kind = "error"
     if kind == "error":
-        out({"type": "error", "code": "device_unavailable", "message": "no such device"})
+        message = os.environ.get("FAKE_ASR_MESSAGE", "no such device")
+        out({"type": "error", "code": "device_unavailable", "message": message})
         sys.exit(4)
     if kind == "exit":
         sys.exit(1)
@@ -121,7 +139,7 @@ def main():
             note("ops.jsonl", {**head, "pid": os.getpid()})
             continue
         run = head["id"]
-        kind = os.environ.get("FAKE_ASR_WARMUP", "ok") if warm_up else behaviour()
+        kind = per_child(os.environ.get("FAKE_ASR_WARMUP", "ok")) if warm_up else behaviour()
         head["warmup"] = warm_up
         warm_up = False
         if kind == "no_read":
@@ -160,7 +178,7 @@ def main():
             out("ggml: something on stdout")
             out(result(run, parts))
         elif kind == "failed":
-            out(error(run, "failed", "boom"))
+            out(error(run, "failed", os.environ.get("FAKE_ASR_MESSAGE", "boom")))
         else:
             sys.exit("unknown behaviour " + kind)
     if os.environ.get("FAKE_ASR_IGNORE_EOF"):
