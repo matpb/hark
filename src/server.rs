@@ -552,7 +552,8 @@ fn parse_x_diarize(raw: Option<&str>) -> Result<bool, ApiError> {
     }
 }
 
-/// Voiceprints are not part of transcriptions or jobs (D30): the field is refused whatever its value.
+/// Voiceprints come only from the diarize and session routes: transcriptions and jobs refuse the field whatever
+/// its value.
 fn refuse_embeddings(form: &Form) -> Result<(), ApiError> {
     if form.x_embeddings.is_some() {
         return Err(ApiError::invalid(
@@ -745,11 +746,12 @@ fn validate_fields_for(form: Form, diarized: bool) -> Result<ParsedRequest, ApiE
 }
 
 fn audio_error(e: AudioError) -> ApiError {
+    let message = strip_any_path(e.to_string());
     match e {
         AudioError::TooLong(_) => ApiError {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             kind: "invalid_request_error",
-            message: format!("{e}; submit long audio through the jobs API (/hark/v1/jobs)"),
+            message: format!("{message}; submit long audio through the jobs API (/hark/v1/jobs)"),
             param: Some("file"),
             code: "audio_too_long",
             retry_after: None,
@@ -758,9 +760,9 @@ fn audio_error(e: AudioError) -> ApiError {
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "ffmpeg_unavailable",
-            e.to_string(),
+            message,
         ),
-        _ => ApiError::invalid("file", "invalid_audio", e.to_string()),
+        _ => ApiError::invalid("file", "invalid_audio", message),
     }
 }
 
@@ -780,19 +782,87 @@ impl From<KeywordError> for ApiError {
     }
 }
 
-/// Drops every path-like word (a `/` or `\`, or a `C:` drive prefix), so log lines and client messages never carry file system layout.
+/// Replaces every path (a word with `/` or `\`, or a `C:` drive prefix, and the rest of a spaced path) with
+/// `<path>`, so log lines and client messages never carry file system layout.
 pub(crate) fn strip_paths(text: &str) -> String {
-    text.split_whitespace()
-        .map(|w| if is_path_word(w) { "<path>" } else { w })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        if is_path_word(words[i]) {
+            out.push("<path>");
+            i = path_end(&words, i) + 1;
+        } else {
+            out.push(words[i]);
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
+/// `strip_paths` for text that holds a path; any other text comes back byte for byte.
+pub(crate) fn strip_any_path(text: String) -> String {
+    if text.split_whitespace().any(is_path_word) {
+        strip_paths(&text)
+    } else {
+        text
+    }
 }
 
 fn is_path_word(w: &str) -> bool {
-    let b = w.trim_start_matches(['(', '"', '\'', '[']).as_bytes();
-    w.contains('/')
-        || w.contains('\\')
-        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+    w.contains('/') || w.contains('\\') || has_drive(w.trim_start_matches(['(', '"', '\'', '[']))
+}
+
+fn has_drive(w: &str) -> bool {
+    let b = w.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Last word of the path at `words[start]`: its closing quote, else the last word before punctuation or a new
+/// path that has a separator or first gives the name an extension.
+fn path_end(words: &[&str], start: usize) -> usize {
+    let first = words[start].trim_start_matches(['(', '[']);
+    if let Some(quote) = first.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let closes = |w: &&str| {
+            w.trim_end_matches([':', ',', ';', '.', ')', ']'])
+                .ends_with(quote)
+        };
+        if let Some(n) = words[start..].iter().position(closes) {
+            return start + n;
+        }
+    }
+    let mut end = start;
+    for i in start + 1..words.len() {
+        let w = words[i];
+        if words[i - 1].ends_with([':', ',', ';', ')', ']', '"', '\'']) || starts_path(w) {
+            break;
+        }
+        if is_path_word(w) || (!has_extension(words[end]) && has_extension(w)) {
+            end = i;
+        }
+    }
+    end
+}
+
+fn starts_path(w: &str) -> bool {
+    let w = w.trim_start_matches(['(', '"', '\'', '[']);
+    w.starts_with(['/', '\\', '~'])
+        || ["./", "../", ".\\", "..\\"]
+            .iter()
+            .any(|p| w.starts_with(p))
+        || has_drive(w)
+}
+
+fn has_extension(w: &str) -> bool {
+    let w = w.trim_end_matches(['.', ':', ',', ';', ')', ']', '"', '\'']);
+    let name = w.rsplit(['/', '\\']).next().unwrap_or(w);
+    let name = name.split(':').next().unwrap_or(name);
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (2..=8).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+    })
 }
 
 /// Client-safe error for an engine failure; the detail goes to the log under `request_id`.
@@ -1852,8 +1922,74 @@ mod tests {
         );
     }
 
+    /// The request of `multipart`, sent in 4 KiB frames that arrive one at a time.
+    async fn in_frames(req: Request<Body>) -> Request<Body> {
+        let (parts, body) = req.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let body = Body::from_stream(futures_util::stream::unfold(bytes, |mut rest| async {
+            tokio::task::yield_now().await;
+            let frame = rest.split_to(rest.len().min(4096));
+            (!frame.is_empty()).then_some((Ok::<_, std::io::Error>(frame), rest))
+        }));
+        Request::from_parts(parts, body)
+    }
+
+    #[tokio::test]
+    async fn a_text_field_over_64_kib_is_refused_and_one_at_the_cap_is_not() {
+        let a = app("textcap");
+        let w = wav(16000, 32000);
+        let at_cap = vec![b'a'; 65536];
+        let (s, v, _) = call(
+            a.clone(),
+            multipart(&[("file", &w), ("model", b"whisper-1"), ("prompt", &at_cap)]),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let over = vec![b'a'; 65537];
+        for name in ["prompt", "language", "x_vocabulary", "keywords[]"] {
+            let req = multipart(&[("file", &w), ("model", b"whisper-1"), (name, &over)]);
+            let (s, v, _) = call(a.clone(), in_frames(req).await).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{name}: {v}");
+            assert_envelope(&v, "field_too_large");
+            assert_eq!(
+                v["error"]["message"],
+                format!("field `{name}` is too large")
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_messages_lose_their_paths_and_are_otherwise_untouched() {
+        let head = "could not decode audio: ffmpeg could not decode the file: ";
+        for (line, want) in [
+            (
+                "cannot open /srv/My Models/x.gguf: bad magic",
+                "cannot open <path> bad magic",
+            ),
+            (r"C:\Users\A B\clip.wav: denied", "<path> denied"),
+            (
+                "the upload:  Invalid data\tfound when processing input",
+                "the upload:  Invalid data\tfound when processing input",
+            ),
+            ("", ""),
+        ] {
+            let e = audio_error(AudioError::Decode(format!(
+                "ffmpeg could not decode the file: {line}"
+            )));
+            assert_eq!(e.message, format!("{head}{want}"), "{line}");
+            assert_eq!(e.code, "invalid_audio");
+        }
+        let e = audio_error(AudioError::FfmpegMissing("cannot run /opt/x/ffmpeg".into()));
+        assert_eq!(e.message, "ffmpeg is not available: cannot run <path>");
+        assert_eq!(
+            audio_error(AudioError::TooLong(5)).message,
+            "audio is longer than the 5 s limit; submit long audio through the jobs API (/hark/v1/jobs)"
+        );
+    }
+
     #[tokio::test]
     async fn garbage_audio_is_400_and_server_survives() {
+        crate::require::ffmpeg();
         let a = app("garbage");
         let (s, v, _) = call(
             a.clone(),
@@ -1875,6 +2011,7 @@ mod tests {
 
     #[tokio::test]
     async fn playlist_uploads_are_400_invalid_audio() {
+        crate::require::ffmpeg();
         let d = std::env::temp_dir().join(format!("hark-playlist-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let wav_path = d.join("local.wav");
@@ -1896,6 +2033,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_16k_wav_goes_through_ffmpeg() {
+        crate::require::ffmpeg();
         let (s, v, _) = call(
             app("ffmpeg"),
             multipart(&[("file", &wav(44100, 44100 * 2)), ("model", b"whisper-1")]),
@@ -2189,8 +2327,32 @@ mod tests {
         assert_envelope(&v, "rate_limit_exceeded");
     }
 
+    /// Holds a fake call open: it reports on `started`, then blocks until the test drops the release sender.
+    struct Hold {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Hold {
+        fn new() -> (
+            Hold,
+            tokio::sync::mpsc::UnboundedReceiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (release_tx, release) = std::sync::mpsc::channel();
+            (Hold { started, release }, started_rx, release_tx)
+        }
+
+        fn wait(&self) {
+            let _ = self.started.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(20));
+        }
+    }
+
     struct CountBackend {
         runs: Arc<std::sync::atomic::AtomicUsize>,
+        hold: Arc<std::sync::Mutex<Option<Hold>>>,
     }
 
     impl crate::scheduler::Backend for CountBackend {
@@ -2214,12 +2376,11 @@ mod tests {
             abort: &AtomicBool,
         ) -> Result<crate::scheduler::ChunkOut, crate::scheduler::ChunkFailure> {
             self.runs.fetch_add(1, Ordering::SeqCst);
-            let end = Instant::now() + Duration::from_millis(120);
-            while Instant::now() < end {
-                if abort.load(Ordering::SeqCst) {
-                    return Err(crate::scheduler::ChunkFailure::Aborted);
-                }
-                std::thread::sleep(Duration::from_millis(2));
+            if let Some(hold) = &*self.hold.lock().unwrap() {
+                hold.wait();
+            }
+            if abort.load(Ordering::SeqCst) {
+                return Err(crate::scheduler::ChunkFailure::Aborted);
             }
             Ok(crate::scheduler::ChunkOut::default())
         }
@@ -2230,8 +2391,12 @@ mod tests {
         use crate::engine::WhisperEngine;
         use crate::scheduler::SchedulerConfig;
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hold = Arc::new(std::sync::Mutex::new(None));
         let engine = Arc::new(WhisperEngine::with_backend(
-            CountBackend { runs: runs.clone() },
+            CountBackend {
+                runs: runs.clone(),
+                hold: hold.clone(),
+            },
             SchedulerConfig {
                 states: 1,
                 max_interactive_waiting: 4,
@@ -2251,22 +2416,32 @@ mod tests {
         let full = runs.swap(0, Ordering::SeqCst);
         assert!(full >= 3, "the clip must take several chunks, got {full}");
 
-        let dropped = tokio::time::timeout(Duration::from_millis(250), app.oneshot(make())).await;
-        assert!(dropped.is_err(), "the request should still be running");
-        let at_drop = runs.load(Ordering::SeqCst);
-        assert!(at_drop >= 1);
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        let after = runs.load(Ordering::SeqCst);
-        assert!(
-            after <= at_drop + 1 && after < full,
-            "chunks kept running after the disconnect: {at_drop} at drop, {after} after, {full} for a full run"
-        );
-        let s = engine.status();
-        assert_eq!((s.queues.interactive, s.queues.batch), (0, 0));
-        assert!(
-            s.running.iter().all(|r| r.status == "idle"),
-            "{:?}",
-            s.running
+        let (held, mut started, release) = Hold::new();
+        *hold.lock().unwrap() = Some(held);
+        let mut request = Box::pin(app.oneshot(make()));
+        tokio::select! {
+            r = &mut request => panic!("answered during the first chunk: {:?}", r.map(|r| r.status())),
+            s = tokio::time::timeout(Duration::from_secs(20), started.recv()) => {
+                s.expect("the first chunk started").unwrap();
+            }
+        }
+        drop(request);
+        drop(release);
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let s = engine.status();
+            if (s.queues.interactive, s.queues.batch) == (0, 0)
+                && s.running.iter().all(|r| r.status == "idle")
+            {
+                break;
+            }
+            assert!(Instant::now() < end, "still busy: {:?}", s.running);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "chunks kept running after the disconnect, {full} make a full run"
         );
     }
 
@@ -2705,6 +2880,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_job_reports_job_failed_and_origin_is_refused() {
+        crate::require::ffmpeg();
         let j = jobs_app("failed", true);
         std::fs::write(j.root.join("junk.bin"), b"not audio at all").unwrap();
         let path = j.root.join("junk.bin").display().to_string();
@@ -2897,8 +3073,8 @@ mod tests {
     #[derive(Default)]
     struct Recording {
         calls: std::sync::Mutex<Vec<String>>,
-        /// Milliseconds an unload takes, to hold a delete open.
-        unload_ms: std::sync::atomic::AtomicU64,
+        /// While set, an unload is held open, and with it the delete that asked for it.
+        unload_hold: std::sync::Mutex<Option<Hold>>,
     }
     impl Transcriber for Recording {
         fn load_model(&self, m: &ModelRef) -> Result<(), EngineError> {
@@ -2907,7 +3083,9 @@ mod tests {
         }
         fn unload_model(&self, id: &str) -> Result<bool, EngineError> {
             self.calls.lock().unwrap().push(format!("unload {id}"));
-            std::thread::sleep(Duration::from_millis(self.unload_ms.load(Ordering::SeqCst)));
+            if let Some(hold) = &*self.unload_hold.lock().unwrap() {
+                hold.wait();
+            }
             Ok(true)
         }
         fn set_deleting(&self, id: &str, on: bool) {
@@ -3049,33 +3227,32 @@ mod tests {
     #[tokio::test]
     async fn a_load_during_a_delete_waits_and_then_finds_the_model_gone() {
         let (app, engine, own, _) = admin_app("delete-race");
-        engine.unload_ms.store(400, Ordering::SeqCst);
+        let (held, mut started, release) = Hold::new();
+        *engine.unload_hold.lock().unwrap() = Some(held);
         let deleting = tokio::spawn({
             let app = app.clone();
             async move { call(app, request("DELETE", "/hark/v1/models/base", None)).await }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let started = Instant::now();
-        let (st, v, _) = call(
+        tokio::time::timeout(Duration::from_secs(20), started.recv())
+            .await
+            .expect("the delete reached the unload")
+            .unwrap();
+        let mut load = std::pin::pin!(call(
             app.clone(),
             request("POST", "/hark/v1/models/base/load", None),
-        )
-        .await;
-        assert!(
-            started.elapsed() >= Duration::from_millis(200),
-            "the load waited for the delete"
-        );
+        ));
+        // One poll takes the load as far as it can get while the delete is held.
+        let early = std::future::poll_fn(|cx| std::task::Poll::Ready(load.as_mut().poll(cx))).await;
+        assert!(early.is_pending(), "the load answered during the delete");
+        drop(release);
+        assert_eq!(deleting.await.unwrap().0, StatusCode::OK);
+        let (st, v, _) = load.await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
         assert!(!own.join("ggml-base.bin").exists());
-        assert_eq!(deleting.await.unwrap().0, StatusCode::OK);
-        assert!(
-            !engine
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| c == "load base"),
-            "the model was never reloaded in between"
+        assert_eq!(
+            *engine.calls.lock().unwrap(),
+            vec!["deleting base true", "unload base", "deleting base false"],
+            "the model was never loaded again"
         );
     }
 
@@ -3368,7 +3545,13 @@ mod tests {
     async fn concurrent_upload_bodies_are_capped_with_429_and_retry_after() {
         let mut cfg = Config::default();
         cfg.server.max_concurrent_uploads = 1;
-        let app = app_with("uploads", cfg);
+        let state = test_state(
+            "uploads",
+            cfg,
+            Arc::new(Fake),
+            VocabularyStore::new(&Default::default()),
+        );
+        let app = router(state.clone());
         let w = wav(16000, 32000);
         let head = [
             &b"--XB\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n"[..],
@@ -3379,7 +3562,11 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
         tx.send(Bytes::from(head)).await.unwrap();
         let first = tokio::spawn(app.clone().oneshot(slow_upload_request(rx)));
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let end = Instant::now() + Duration::from_secs(30);
+        while state.uploads.available_permits() > 0 {
+            assert!(Instant::now() < end, "the first upload took no permit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let resp = app
             .clone()
             .oneshot(multipart(&[("file", &w), ("model", b"whisper-1")]))
@@ -3528,5 +3715,46 @@ mod tests {
             strip_paths(r"failed at C:\Users\bob\x.rs:4 and (D:\tmp) or ..\up with oops"),
             "failed at <path> and <path> or <path> with oops"
         );
+    }
+
+    #[test]
+    fn a_path_with_spaces_is_stripped_whole() {
+        for (text, want) in [
+            ("/home/you/My Models/x.gguf: not found", "<path> not found"),
+            (
+                "cannot load /srv/My Models Backup/x.gguf: bad magic",
+                "cannot load <path> bad magic",
+            ),
+            (
+                "cannot load /srv/models/My Model.gguf",
+                "cannot load <path>",
+            ),
+            (
+                r"load C:\Program Files (x86)\hark\x.dll failed",
+                "load <path> failed",
+            ),
+            (
+                "cannot open \"/srv/My Models\": denied",
+                "cannot open <path> denied",
+            ),
+            (
+                "remove '/srv/the model's old files' today",
+                "remove <path> today",
+            ),
+            (
+                "copy /srv/a to /srv/My Files/b failed",
+                "copy <path> to <path> failed",
+            ),
+            (
+                "open /etc/hosts failed, see the log",
+                "open <path> failed, see the log",
+            ),
+            (
+                "/srv/x.gguf is not a model.bin",
+                "<path> is not a model.bin",
+            ),
+        ] {
+            assert_eq!(strip_paths(text), want, "{text}");
+        }
     }
 }

@@ -96,6 +96,8 @@ pub struct HelperConfig {
     pub helper: PathBuf,
     /// GPU description handed to `--device`; `None` when hark runs on the CPU.
     pub device: Option<String>,
+    /// Which of the Vulkan devices with that description is meant, counted from 0.
+    pub device_ordinal: usize,
     pub timing: Timing,
     /// Free memory of that device in MiB; `None` when unknown.
     pub free_mib: Box<dyn Fn() -> Option<u64> + Send>,
@@ -191,9 +193,11 @@ enum Request {
     Close {
         reply: Sender<()>,
     },
-    /// Starts a child again if the last one was refused for GPU memory.
+    /// Starts a child when there is none and says how that went; with `refused_only`, only after
+    /// a refusal for GPU memory.
     Revive {
-        reply: Sender<()>,
+        refused_only: bool,
+        reply: Sender<Result<(), EngineError>>,
     },
 }
 
@@ -258,6 +262,8 @@ struct Shared {
     ready: AtomicBool,
     /// Closes not served yet, a drop included; a start gives up while there is one.
     closing: AtomicUsize,
+    /// Starts asked for whose outcome is not recorded yet.
+    starting: AtomicUsize,
     down: Mutex<Option<Down>>,
     /// The model of the last load.
     model: Mutex<Option<ModelRef>>,
@@ -336,6 +342,22 @@ impl Drop for Live {
     }
 }
 
+/// Counts a start as under way until it is dropped.
+struct Starting(Arc<Shared>);
+
+impl Starting {
+    fn new(shared: &Arc<Shared>) -> Starting {
+        shared.starting.fetch_add(1, Ordering::SeqCst);
+        Starting(shared.clone())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.starting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Session {
     child: Child,
     /// Dropping it closes the child's stdin.
@@ -407,6 +429,7 @@ fn each_line(from: impl Read, mut line: impl FnMut(String) -> bool) {
 struct ChildConfig {
     helper: PathBuf,
     device: Option<String>,
+    device_ordinal: usize,
     timing: Timing,
     env: Vec<(String, String)>,
 }
@@ -441,11 +464,7 @@ impl Supervisor {
             match request {
                 Request::Load { model, reply } => {
                     self.close();
-                    let started = self.start(&model, &AtomicBool::new(false)).map_err(|e| {
-                        e.unwrap_or_else(|| {
-                            EngineError::Load(format!("{}: the load was stopped", model.id))
-                        })
-                    });
+                    let started = self.load(&model);
                     self.model = Some(model);
                     let _ = reply.send(started);
                 }
@@ -457,19 +476,33 @@ impl Supervisor {
                     self.shared.closing.fetch_sub(1, Ordering::SeqCst);
                     let _ = reply.send(());
                 }
-                Request::Revive { reply } => {
-                    if self.session.is_none()
-                        && self.shared.waiting_for_memory()
-                        && let Some(model) = self.model.clone()
-                    {
-                        // `start` records the outcome.
-                        let _ = self.start(&model, &AtomicBool::new(false));
-                    }
-                    let _ = reply.send(());
+                Request::Revive {
+                    refused_only,
+                    reply,
+                } => {
+                    let _ = reply.send(self.revive(refused_only));
                 }
             }
         }
         self.close();
+    }
+
+    /// A start nothing can abort but a close.
+    fn load(&mut self, model: &ModelRef) -> Result<(), EngineError> {
+        self.start(model, &AtomicBool::new(false)).map_err(|e| {
+            e.unwrap_or_else(|| EngineError::Load(format!("{}: the load was stopped", model.id)))
+        })
+    }
+
+    fn revive(&mut self, refused_only: bool) -> Result<(), EngineError> {
+        self.drop_spoiled();
+        if self.session.is_some() || (refused_only && !self.shared.waiting_for_memory()) {
+            return Ok(());
+        }
+        match self.model.clone() {
+            Some(model) => self.load(&model),
+            None => Ok(()),
+        }
     }
 
     fn close(&mut self) {
@@ -498,6 +531,7 @@ impl Supervisor {
     /// Starts a child for `model` and records the outcome. `Err(None)` when `abort` or a close
     /// stopped it, which is no failure.
     fn start(&mut self, model: &ModelRef, abort: &AtomicBool) -> Result<(), Option<EngineError>> {
+        let _starting = Starting::new(&self.shared);
         let started = self.spawn(model, abort);
         match &started {
             Ok(()) => {
@@ -566,7 +600,14 @@ impl Supervisor {
             .arg("--model")
             .arg(&model.path)
             .arg("--device")
-            .arg(&device)
+            .arg(&device);
+        // Only when needed: an older helper does not know the argument.
+        if self.config.device_ordinal > 0 {
+            command
+                .arg("--device-ordinal")
+                .arg(self.config.device_ordinal.to_string());
+        }
+        command
             .envs(self.config.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -894,6 +935,7 @@ impl HelperBackend {
             child: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             closing: AtomicUsize::new(0),
+            starting: AtomicUsize::new(0),
             down: Mutex::default(),
             model: Mutex::default(),
             self_loading: AtomicBool::new(false),
@@ -904,6 +946,7 @@ impl HelperBackend {
             config: ChildConfig {
                 helper: config.helper,
                 device: config.device,
+                device_ordinal: config.device_ordinal,
                 timing: config.timing,
                 env: config.env,
             },
@@ -943,14 +986,18 @@ impl HelperBackend {
     }
 
     pub(crate) fn health(&self) -> Health {
+        // Read first: a start records its child or its refusal before it stops counting.
+        let starting = self.shared.starting.load(Ordering::SeqCst) > 0;
         if self.shared.child.load(Ordering::SeqCst) {
             return match self.shared.ready.load(Ordering::SeqCst) {
                 true => Health::Ready,
                 false => Health::Loading,
             };
         }
+        // A recorded failure stands until the next start spawns or records its own.
         match lock(&self.shared.down).clone() {
             Some(down) => Health::Down(down),
+            None if starting => Health::Loading,
             None => Health::NotLoaded,
         }
     }
@@ -997,15 +1044,38 @@ impl HelperBackend {
 
     /// Starts a child for a model that is loaded but lost its child to a refused start.
     pub(crate) fn revive(&self) {
+        // The supervisor records and logs the outcome of the start.
+        let _ = self.restart(true);
+    }
+
+    /// Starts a child for the loaded model when there is none, whatever took the last one.
+    pub(crate) fn ensure_child(&self) -> Result<(), EngineError> {
+        self.restart(false)
+    }
+
+    fn restart(&self, refused_only: bool) -> Result<(), EngineError> {
+        let gone = || EngineError::Load("the asr helper supervisor is gone".into());
         let (reply, done) = mpsc::channel();
-        if self.send(Request::Revive { reply }) {
-            let _ = done.recv();
+        // Covers the wait for the supervisor. Not the self-load's retry, whose reply can outlast an unload.
+        let _starting = (!refused_only).then(|| Starting::new(&self.shared));
+        if !self.send(Request::Revive {
+            refused_only,
+            reply,
+        }) {
+            return Err(gone());
         }
+        done.recv().map_err(|_| gone())?
     }
 
     /// Every later start gives up; for the end of the engine.
     pub(crate) fn retire(&self) {
         self.shared.closing.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A close is waiting for the supervisor.
+    #[cfg(test)]
+    pub(crate) fn closing(&self) -> bool {
+        self.shared.closing.load(Ordering::SeqCst) > 0
     }
 
     #[cfg(test)]
@@ -1104,6 +1174,8 @@ impl Backend for HelperBackend {
         let gone = || EngineError::Load("the asr helper supervisor is gone".into());
         let (reply, loaded) = mpsc::channel();
         *lock(&self.shared.model) = Some(model.clone());
+        // Covers the wait for the supervisor, which may still be closing the last child.
+        let _starting = Starting::new(&self.shared);
         if !self.send(Request::Load {
             model: model.clone(),
             reply,
@@ -1131,8 +1203,11 @@ impl Backend for HelperBackend {
 
     /// An admin or idle unload.
     fn drop_active(&self) {
-        self.forget();
+        // No start between the two, or a refused one would record the wait again.
+        self.shared.closing.fetch_add(1, Ordering::SeqCst);
         self.close();
+        self.forget();
+        self.shared.closing.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn run(
@@ -1211,8 +1286,9 @@ impl Backend for HelperBackend {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write;
+    use std::process::Command;
     use std::sync::atomic::AtomicU64;
 
     use super::*;
@@ -1221,6 +1297,8 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/fake-asr-helper.py"
     );
+
+    const PATIENT: Duration = Duration::from_secs(60);
 
     fn scratch(tag: &str) -> (PathBuf, ModelRef) {
         let dir = std::env::temp_dir().join(format!("hark-helper-{}-{tag}", std::process::id()));
@@ -1236,10 +1314,20 @@ mod tests {
     }
 
     fn config(helper: &str, env: Vec<(String, String)>) -> HelperConfig {
+        if helper == FAKE {
+            crate::require::python3();
+        }
         HelperConfig {
             helper: helper.into(),
             device: Some("cpu".into()),
-            timing: Timing::default(),
+            device_ordinal: 0,
+            // No healthy child reaches these, however loaded the machine.
+            timing: Timing {
+                hello: PATIENT,
+                warmup: PATIENT,
+                run_base: PATIENT,
+                ..Timing::default()
+            },
             free_mib: Box::new(|| None),
             reserve_mib: Box::new(|| 0),
             default_model: None,
@@ -1259,16 +1347,15 @@ mod tests {
         let (reply, loaded) = mpsc::channel();
         assert!(backend.send(Request::Load { model, reply }));
         let starts = dir.join("starts.jsonl");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !std::fs::read_to_string(&starts).is_ok_and(|s| s.ends_with('\n')) {
-            assert!(Instant::now() < deadline, "no child");
-            std::thread::sleep(POLL);
-        }
+        until("the child starts", || {
+            std::fs::read_to_string(&starts).is_ok_and(|s| s.ends_with('\n'))
+        });
         let start: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&starts).unwrap()).unwrap();
         let started = Instant::now();
         drop(backend);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // Far below the hello limit, which is what a drop that did not stop the load would take.
+        assert!(started.elapsed() < WAIT);
         assert!(!std::path::Path::new(&format!("/proc/{}", start["pid"])).exists());
         assert!(matches!(loaded.try_recv(), Ok(Err(EngineError::Load(_)))));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1338,6 +1425,213 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What a held look at the gate waits for: the free memory to answer with.
+    type Held = (Sender<()>, Receiver<u64>);
+
+    /// A memory gate on which a test can hold the supervisor's next look.
+    #[derive(Clone)]
+    pub(crate) struct HeldGate {
+        pub free: Arc<AtomicU64>,
+        next: Arc<Mutex<Option<Held>>>,
+    }
+
+    impl HeldGate {
+        pub(crate) fn new(free: u64) -> HeldGate {
+            HeldGate {
+                free: Arc::new(AtomicU64::new(free)),
+                next: Arc::default(),
+            }
+        }
+
+        /// The signal that the look was reached, and the sender of its answer.
+        pub(crate) fn hold(&self) -> (Receiver<()>, Sender<u64>) {
+            let (entered, seen) = mpsc::channel();
+            let (answer, held) = mpsc::channel();
+            *lock(&self.next) = Some((entered, held));
+            (seen, answer)
+        }
+
+        pub(crate) fn free_mib(&self) -> Box<dyn Fn() -> Option<u64> + Send> {
+            let gate = self.clone();
+            Box::new(move || {
+                let supervisor = std::thread::current().name() == Some("hark-asr");
+                let held = supervisor.then(|| lock(&gate.next).take()).flatten();
+                Some(match held {
+                    Some((entered, answer)) => {
+                        entered.send(()).unwrap();
+                        answer.recv_timeout(WAIT).expect("the gate opens")
+                    }
+                    None => gate.free.load(Ordering::SeqCst),
+                })
+            })
+        }
+    }
+
+    pub(crate) const WAIT: Duration = Duration::from_secs(30);
+
+    pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < end, "timed out waiting until {what}");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// The pids of the fake's starts under `dir`.
+    pub(crate) fn pids(dir: &std::path::Path) -> Vec<u64> {
+        std::fs::read_to_string(dir.join("starts.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|s| s["pid"].as_u64())
+            .collect()
+    }
+
+    /// Kills the newest child and waits until the supervisor saw it go.
+    pub(crate) fn lose_child(backend: &HelperBackend, dir: &std::path::Path) {
+        let pid = *pids(dir).last().expect("a child");
+        let killed = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        until("the loss is seen", || {
+            matches!(backend.health(), Health::Down(Down::Crashed(_)))
+        });
+    }
+
+    fn held_backend(tag: &str) -> (HelperBackend, PathBuf, ModelRef, HeldGate) {
+        let (dir, model) = scratch(tag);
+        let gate = HeldGate::new(1 << 20);
+        let env = vec![("FAKE_ASR_DIR".to_string(), dir.display().to_string())];
+        let mut helper = config(FAKE, env);
+        helper.free_mib = gate.free_mib();
+        let backend = HelperBackend::new(helper);
+        backend.load(&model, 1).unwrap();
+        (backend, dir, model, gate)
+    }
+
+    #[test]
+    fn a_drop_active_ends_a_wait_that_a_start_in_flight_records_again() {
+        let (backend, dir, _, gate) = held_backend("dropwait");
+        lose_child(&backend, &dir);
+        gate.free.store(100, Ordering::SeqCst);
+        let task = ChunkTask {
+            audio: Arc::new(vec![0.0; 32_000]),
+            span: Span {
+                start: 0,
+                end: 32_000,
+            },
+            pieces: Arc::default(),
+            opts: Arc::default(),
+            language: None,
+        };
+        backend.run(0, &task, &AtomicBool::new(false)).unwrap_err();
+        assert!(backend.waiting_for_memory());
+        let (entered, answer) = gate.hold();
+        std::thread::scope(|s| {
+            s.spawn(|| backend.revive());
+            entered
+                .recv_timeout(WAIT)
+                .expect("the start is in the gate");
+            let dropped = s.spawn(|| backend.drop_active());
+            until("the close is asked for", || backend.closing());
+            answer.send(100).unwrap();
+            dropped.join().unwrap();
+        });
+        assert!(!backend.waiting_for_memory());
+        assert!(matches!(backend.health(), Health::NotLoaded));
+        assert_eq!(pids(&dir).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_start_gets_between_the_close_and_the_forget_of_a_drop_active() {
+        let (backend, dir, model, _) = held_backend("dropgap");
+        let pid = pids(&dir)[0];
+        std::thread::scope(|s| {
+            // Holds `forget` back once the close is done.
+            let down = lock(&backend.shared.down);
+            s.spawn(|| backend.drop_active());
+            until("the child is closed", || {
+                !std::path::Path::new(&format!("/proc/{pid}")).exists()
+            });
+            let (reply, loaded) = mpsc::channel();
+            assert!(backend.send(Request::Load { model, reply }));
+            let mut answer = None;
+            until("the start is answered or spawns", || {
+                answer = answer.take().or_else(|| loaded.try_recv().ok());
+                answer.is_some() || pids(&dir).len() > 1
+            });
+            assert_eq!(pids(&dir).len(), 1, "a child started");
+            assert!(matches!(answer, Some(Err(EngineError::Load(_)))));
+            drop(down);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_held_start_reports_loading_until_a_refusal_stands() {
+        let (dir, model) = scratch("starting");
+        let gate = HeldGate::new(1 << 20);
+        let env = vec![("FAKE_ASR_DIR".to_string(), dir.display().to_string())];
+        let mut helper = config(FAKE, env);
+        helper.free_mib = gate.free_mib();
+        let backend = HelperBackend::new(helper);
+        let refused = || {
+            matches!(
+                backend.health(),
+                Health::Down(Down::NoMemory { free_mib: 100, .. })
+            )
+        };
+        assert!(matches!(backend.health(), Health::NotLoaded));
+        let (entered, answer) = gate.hold();
+        std::thread::scope(|s| {
+            let load = s.spawn(|| backend.load(&model, 1));
+            entered
+                .recv_timeout(WAIT)
+                .expect("the start is in the gate");
+            assert!(matches!(backend.health(), Health::Loading));
+            answer.send(100).unwrap();
+            assert!(load.join().unwrap().is_err());
+        });
+        assert!(refused());
+        // A retry looks at the gate again; the refusal stays on show.
+        let (entered, answer) = gate.hold();
+        std::thread::scope(|s| {
+            let retry = s.spawn(|| backend.ensure_child());
+            entered
+                .recv_timeout(WAIT)
+                .expect("the retry is in the gate");
+            assert!(refused());
+            answer.send(100).unwrap();
+            assert!(retry.join().unwrap().is_err());
+        });
+        assert!(refused());
+        assert_eq!(pids(&dir), Vec::<u64>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn revive_waits_for_a_refusal_for_memory_and_ensure_child_does_not() {
+        let (backend, dir, _, gate) = held_backend("revivekinds");
+        lose_child(&backend, &dir);
+        backend.revive();
+        assert_eq!(pids(&dir).len(), 1);
+        gate.free.store(100, Ordering::SeqCst);
+        assert!(matches!(
+            backend.ensure_child(),
+            Err(EngineError::NoGpuMemory { free_mib: 100, .. })
+        ));
+        assert!(backend.waiting_for_memory());
+        gate.free.store(1 << 20, Ordering::SeqCst);
+        backend.ensure_child().unwrap();
+        backend.ensure_child().unwrap();
+        assert_eq!(pids(&dir).len(), 2);
+        assert!(matches!(backend.health(), Health::Ready));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<u8>>>);
 
@@ -1399,6 +1693,7 @@ mod tests {
             config: ChildConfig {
                 helper: "/nonexistent/asr-helper".into(),
                 device: Some("cpu".into()),
+                device_ordinal: 0,
                 timing: Timing::default(),
                 env: Vec::new(),
             },

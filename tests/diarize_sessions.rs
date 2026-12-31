@@ -3,13 +3,13 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -24,10 +24,8 @@ use hark::scheduler::{DeviceStatus, ModelStatus, StatusReport};
 use hark::server::{AppState, router};
 use hark::vocabulary::VocabularyStore;
 
-const FAKE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/fake-speaker-helper.py"
-);
+mod support;
+
 const DIAR_FILE: &str = "Nemotron-3-Diarization.q8_0.gguf";
 const EMBED_FILE: &str = "nemo_en_titanet_large.onnx";
 
@@ -89,6 +87,7 @@ struct Opts {
     max_audio_secs: Option<u64>,
     max_concurrent: Option<usize>,
     max_upload_mb: Option<u64>,
+    max_concurrent_uploads: Option<usize>,
     floor: Option<std::time::Duration>,
 }
 
@@ -106,6 +105,7 @@ impl Default for Opts {
             max_audio_secs: None,
             max_concurrent: None,
             max_upload_mb: None,
+            max_concurrent_uploads: None,
             floor: None,
         }
     }
@@ -142,6 +142,7 @@ impl Drop for Rig {
 }
 
 fn rig(tag: &str, o: Opts) -> Rig {
+    support::require_python3();
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "hark-diar-test-{}-{tag}-{}",
@@ -158,7 +159,6 @@ fn rig(tag: &str, o: Opts) -> Rig {
     }
     let helper = dir.join("helper.sh");
     if o.helper {
-        let mut script = String::from("#!/bin/sh\n");
         let mut env = vec![
             (
                 "FAKE_ARGV_FILE",
@@ -171,12 +171,7 @@ fn rig(tag: &str, o: Opts) -> Rig {
             ("FAKE_RUNS_FILE", dir.join("runs.txt").display().to_string()),
         ];
         env.extend(o.env.iter().map(|(k, v)| (*k, v.to_string())));
-        for (k, v) in env {
-            script.push_str(&format!("export {k}='{v}'\n"));
-        }
-        script.push_str(&format!("exec python3 '{FAKE}' \"$@\"\n"));
-        std::fs::write(&helper, script).unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::link_speaker_helper(&helper, &env);
     }
     let mut cfg = Config::default();
     cfg.jobs.dir = dir.join("jobs").display().to_string();
@@ -193,6 +188,9 @@ fn rig(tag: &str, o: Opts) -> Rig {
     }
     if let Some(v) = o.max_upload_mb {
         cfg.server.max_upload_mb = v;
+    }
+    if let Some(v) = o.max_concurrent_uploads {
+        cfg.server.max_concurrent_uploads = v;
     }
     let registry = Arc::new(Registry::new(vec![models], BTreeMap::new()));
     let engine = Arc::new(Eng {
@@ -434,6 +432,45 @@ async fn helper_exit_codes_map_to_contract_codes() {
             again.1["error"]["code"], code,
             "a failed open frees the slot"
         );
+    }
+}
+
+#[tokio::test]
+async fn helper_messages_reach_the_client_without_paths() {
+    const MSG: &str = "cannot load /srv/My Models/x.gguf: bad magic";
+    const WANT: &str = "cannot load <path> bad magic";
+    let failing = |env: Vec<(&'static str, &'static str)>| {
+        let mut env = env;
+        env.push(("FAKE_ERR_MSG", MSG));
+        rig(
+            "paths",
+            Opts {
+                env,
+                device: "cpu",
+                ..Opts::default()
+            },
+        )
+    };
+    for (exit, code) in [
+        ("3", "no_capacity"),
+        ("4", "embed_model_unavailable"),
+        ("4", "model_unavailable"),
+    ] {
+        let env = vec![("FAKE_OPEN_EXIT", exit), ("FAKE_ERR_CODE", code)];
+        let session = open(&failing(env.clone()).app, "{}").await;
+        assert_eq!(session.1["error"]["message"], WANT, "{}", session.1);
+        let request = embed_request(r#"[{"slot":0,"start":0.0,"end":1.0}]"#, &wav_16k(1));
+        let embed = send(&failing(env).app, request).await;
+        assert_eq!(embed.1["error"]["message"], WANT, "{}", embed.1);
+    }
+    let other = vec![("FAKE_OPEN_EXIT", "1"), ("FAKE_ERR_CODE", "boom")];
+    let request = embed_request(r#"[{"slot":0,"start":0.0,"end":1.0}]"#, &wav_16k(1));
+    let embed = send(&failing(other).app, request).await;
+    assert_eq!(embed.1["error"]["message"], WANT, "{}", embed.1);
+    for code in ["embed_model_unavailable", "model_unavailable"] {
+        let env = vec![("FAKE_EXIT_CPU", "4"), ("FAKE_ERR_CPU", code)];
+        let file = send(&failing(env).app, file_request(&wav_16k(1), Some("true"))).await;
+        assert_eq!(file.1["error"]["message"], WANT, "{}", file.1);
     }
 }
 
@@ -734,6 +771,50 @@ async fn embed_returns_voiceprints_and_cleans_its_turns_file() {
         "turns",
         "invalid_value",
     );
+}
+
+#[tokio::test]
+async fn concurrent_embed_uploads_are_capped_with_429_and_retry_after() {
+    let r = rig(
+        "embedcap",
+        Opts {
+            max_concurrent_uploads: Some(1),
+            ..Opts::default()
+        },
+    );
+    let turns = r#"[{"slot":0,"start":0,"end":1}]"#;
+    let w = wav_16k(1);
+    let probe = || embed_request(turns, &w);
+    let whole = probe().into_body().collect().await.unwrap().to_bytes();
+    // Ends inside the file part, so the first request holds its permit until the rest arrives.
+    let cut = whole.len() - w.len() / 2;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    tx.send(whole.slice(..cut)).await.unwrap();
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|c| (Ok::<_, std::io::Error>(c), rx))
+    });
+    let mut slow = probe();
+    *slow.body_mut() = Body::from_stream(body);
+    let first = tokio::spawn(r.app.clone().oneshot(slow));
+    let end = Instant::now() + Duration::from_secs(30);
+    let refused = loop {
+        let resp = r.app.clone().oneshot(probe()).await.unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            break resp;
+        }
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(Instant::now() < end, "no upload was ever refused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(refused.headers()["retry-after"], "1");
+    let answer = refused.into_body().collect().await.unwrap().to_bytes();
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(answer["error"]["code"], "too_many_uploads", "{answer}");
+    tx.send(whole.slice(cut..)).await.unwrap();
+    drop(tx);
+    assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+    let (s, v) = send(&r.app, probe()).await;
+    assert_eq!(s, StatusCode::OK, "the permit is released: {v}");
 }
 
 #[tokio::test]
@@ -1071,6 +1152,13 @@ async fn cpu_is_chosen_when_configured_or_when_hark_is_degraded() {
     assert_eq!(diar_status(&r).await["device_reason"], "hark_degraded");
 }
 
+/// Only a hanging helper is meant to hit the time floor. 20 s leaves a busy machine time to start python;
+/// every other case keeps the 60 s default.
+fn hang_floor(tag: &str) -> Option<std::time::Duration> {
+    tag.ends_with("hang")
+        .then_some(std::time::Duration::from_secs(20))
+}
+
 #[tokio::test]
 async fn a_failed_gpu_pass_reruns_once_on_cpu_with_its_reason() {
     let cases: [(&str, Vec<Env>, &str); 5] = [
@@ -1097,7 +1185,7 @@ async fn a_failed_gpu_pass_reruns_once_on_cpu_with_its_reason() {
             tag,
             Opts {
                 env,
-                floor: Some(std::time::Duration::from_secs(1)),
+                floor: hang_floor(tag),
                 ..Opts::default()
             },
         );
@@ -1179,7 +1267,7 @@ async fn a_failing_cpu_pass_is_diarization_failed_and_the_next_request_works() {
             Opts {
                 device: "cpu",
                 env,
-                floor: Some(std::time::Duration::from_secs(1)),
+                floor: hang_floor(tag),
                 ..Opts::default()
             },
         );

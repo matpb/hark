@@ -20,13 +20,18 @@ To install it where hark looks for it (`~/.local/lib/asr-helper/asr-helper`), ru
 ## Usage
 
 ```
-asr-helper --model PATH --device DEVICE
+asr-helper --model PATH --device DEVICE [--device-ordinal N]
 asr-helper --version
 ```
 
 `DEVICE` is the exact description of a Vulkan GPU (for example
 `NVIDIA GeForce RTX 5060 Ti`) or `cpu`. There is no fallback to another device.
 With `cpu` the GPU driver is not loaded.
+
+`--device-ordinal N` picks one of several Vulkan GPUs with that same
+description: `N` counts them from 0 in the order the library lists them, and is 0
+when not given. A number past the last one is `device_unavailable`. With `cpu`
+it has no effect. hark passes it only when `N` is above 0.
 
 `--version` prints `asr-helper 0.1.0 protocol 1`. Bad arguments exit 2.
 

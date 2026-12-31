@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +12,53 @@ pub const SAMPLE_RATE: u32 = 16_000;
 
 /// Plain media demuxers ffmpeg may open for an upload; playlist and concat formats are excluded.
 const FORMAT_WHITELIST: &str = "wav,w64,mp3,aac,flac,ogg,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,amr,aiff,caf,au,mpeg,mpegts,asf,avi,flv,ac3,eac3,dts,truehd,wv,ape,tta,mpc,mpc8,mlp,gsm,voc,spdif";
+
+/// How long a decoder ended by someone else's signal waits for `cancel` before it counts as a failure.
+const SIGNAL_GRACE: Duration = Duration::from_secs(1);
+
+/// Where Homebrew and MacPorts put ffmpeg; the PATH launchd gives an agent names none of these.
+#[cfg(unix)]
+const FFMPEG_ELSEWHERE: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/opt/local/bin/ffmpeg",
+    ]
+} else {
+    &[]
+};
+
+/// What to start as ffmpeg, looked up on every call. It is the bare name when the search finds none, and
+/// always on Windows, so that the system resolves it and reports why it cannot.
+pub fn ffmpeg_program() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let elsewhere: Vec<PathBuf> = FFMPEG_ELSEWHERE.iter().map(PathBuf::from).collect();
+        if let Some(found) = find_ffmpeg(std::env::var_os("PATH").as_deref(), &elsewhere) {
+            return found;
+        }
+    }
+    PathBuf::from("ffmpeg")
+}
+
+/// The first `ffmpeg` this user can execute: in the directories of `path`, then among `elsewhere`.
+#[cfg(unix)]
+fn find_ffmpeg(path: Option<&OsStr>, elsewhere: &[PathBuf]) -> Option<PathBuf> {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("ffmpeg"))
+        .chain(elsewhere.iter().cloned())
+        .find(|file| is_executable(file))
+}
+
+#[cfg(unix)]
+fn is_executable(file: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `name` is a NUL-terminated string that outlives the call.
+    file.is_file()
+        && std::ffi::CString::new(file.as_os_str().as_bytes())
+            .is_ok_and(|name| unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0)
+}
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum AudioError {
@@ -205,7 +254,7 @@ fn run_ffmpeg(
     limits: &DecodeLimits,
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>, AudioError> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = Command::new(ffmpeg_program())
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
         .args([
             "-protocol_whitelist",
@@ -250,7 +299,8 @@ fn run_ffmpeg(
         let _ = std::io::copy(&mut stderr, &mut std::io::sink());
         s
     });
-    let deadline = Instant::now() + limits.ffmpeg_timeout;
+    // A time `Instant` cannot hold is never reached.
+    let deadline = Instant::now().checked_add(limits.ffmpeg_timeout);
     let mut timed_out = false;
     let mut cancelled = false;
     let status = loop {
@@ -262,7 +312,7 @@ fn run_ffmpeg(
         }
         let too_big = over.load(Ordering::Relaxed);
         cancelled = cancel.load(Ordering::SeqCst);
-        if cancelled || too_big || Instant::now() >= deadline {
+        if cancelled || too_big || deadline.is_some_and(|at| Instant::now() >= at) {
             timed_out = !too_big && !cancelled;
             let _ = child.kill();
             break child.wait().ok();
@@ -285,6 +335,16 @@ fn run_ffmpeg(
         )));
     }
     if !status.is_some_and(|s| s.success()) {
+        // ffmpeg exits 255 on SIGTERM; a stop may reach it before the daemon has set `cancel`.
+        if status.is_some_and(|s| matches!(s.code(), None | Some(255))) {
+            let end = Instant::now() + SIGNAL_GRACE;
+            while !cancel.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(AudioError::Cancelled);
+            }
+        }
         let line = err_text.lines().last().unwrap_or("").trim();
         let line = line.replace(&path.display().to_string(), "the upload");
         return Err(AudioError::Decode(format!(
@@ -480,6 +540,7 @@ mod tests {
 
     #[test]
     fn wav_44k_stereo_decodes_through_ffmpeg() {
+        crate::require::ffmpeg();
         let frames = 44_100usize;
         let mut samples = Vec::new();
         for i in 0..frames {
@@ -493,7 +554,19 @@ mod tests {
     }
 
     #[test]
+    fn an_ffmpeg_timeout_past_the_clock_is_never_reached() {
+        crate::require::ffmpeg();
+        let unlimited = DecodeLimits {
+            ffmpeg_timeout: Duration::from_secs(u64::MAX),
+            max_secs: 1800,
+        };
+        let out = decode(&wav(44_100, 1, &vec![0i16; 44_100]), &unlimited).unwrap();
+        assert!((out.len() as i64 - 16_000).abs() < 400, "len {}", out.len());
+    }
+
+    #[test]
     fn garbage_is_invalid_audio() {
+        crate::require::ffmpeg();
         let err = decode(b"definitely not audio", &limits()).unwrap_err();
         assert!(matches!(err, AudioError::Decode(_)), "{err:?}");
     }
@@ -511,6 +584,7 @@ mod tests {
 
     #[test]
     fn empty_and_too_long_are_refused() {
+        crate::require::ffmpeg();
         assert!(matches!(
             decode(&wav(16_000, 1, &[]), &limits()),
             Err(AudioError::Decode(_))
@@ -578,6 +652,7 @@ mod tests {
 
     #[test]
     fn common_containers_still_decode_under_the_format_whitelist() {
+        crate::require::ffmpeg();
         for (ext, codec) in [
             ("mp3", &["-c:a", "libmp3lame"][..]),
             ("m4a", &["-c:a", "aac"]),
@@ -595,6 +670,7 @@ mod tests {
 
     #[test]
     fn playlist_uploads_cannot_read_local_files() {
+        crate::require::ffmpeg();
         let d = scratch("playlist");
         let wav_path = d.join("secret.wav");
         std::fs::copy(JFK, &wav_path).unwrap();
@@ -621,6 +697,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_errors_name_the_upload_not_the_temp_path() {
+        crate::require::ffmpeg();
         let tmp = TempFile::create(b"not media").unwrap();
         let err = run_ffmpeg(&tmp.0, &limits(), &AtomicBool::new(false))
             .unwrap_err()
@@ -631,6 +708,7 @@ mod tests {
 
     #[test]
     fn a_cancel_flag_kills_a_running_ffmpeg_promptly() {
+        crate::require::ffmpeg();
         let d = scratch("cancel");
         let long = d.join("long.wav");
         let st = Command::new("ffmpeg")
@@ -666,8 +744,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// `<root>/<dir>/ffmpeg`, an empty file with `mode`.
+    #[cfg(unix)]
+    fn program(root: &Path, dir: &str, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        let file = root.join(dir).join("ffmpeg");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        file
+    }
+
+    #[cfg(unix)]
+    fn path_of(dirs: &[&Path]) -> std::ffi::OsString {
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffmpeg_is_taken_from_path_first_then_from_the_candidates() {
+        let root = scratch("find");
+        let first = program(&root, "first", 0o755);
+        let second = program(&root, "second", 0o755);
+        let extra = program(&root, "extra", 0o755);
+        let empty = root.join("empty");
+        let both = path_of(&[&empty, first.parent().unwrap(), second.parent().unwrap()]);
+        let found = find_ffmpeg(Some(&both), std::slice::from_ref(&extra));
+        assert_eq!(found, Some(first));
+
+        let without = path_of(&[&empty]);
+        let candidates = [root.join("gone/ffmpeg"), extra.clone(), second];
+        assert_eq!(
+            find_ffmpeg(Some(&without), &candidates),
+            Some(extra.clone())
+        );
+        assert_eq!(find_ffmpeg(None, &candidates), Some(extra));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_file_or_a_directory_named_ffmpeg_is_skipped() {
+        let root = scratch("skip");
+        let plain = program(&root, "plain", 0o644);
+        let folder = root.join("folder/ffmpeg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let good = program(&root, "good", 0o755);
+        let bad = path_of(&[plain.parent().unwrap(), folder.parent().unwrap()]);
+        let all = path_of(&[
+            plain.parent().unwrap(),
+            folder.parent().unwrap(),
+            good.parent().unwrap(),
+        ]);
+        assert_eq!(find_ffmpeg(Some(&all), &[]), Some(good.clone()));
+        let candidates = [plain, folder];
+        assert_eq!(find_ffmpeg(Some(&bad), &candidates), None);
+        let [plain, folder] = candidates;
+        let candidates = [plain, folder, good.clone()];
+        assert_eq!(find_ffmpeg(Some(&bad), &candidates), Some(good));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ffmpeg_installed_after_a_failed_search_is_found() {
+        let root = scratch("later");
+        let path = path_of(&[&root.join("bin")]);
+        let candidates = [root.join("opt/ffmpeg")];
+        assert_eq!(find_ffmpeg(Some(&path), &candidates), None);
+        assert_eq!(find_ffmpeg(None, &[]), None);
+        let installed = program(&root, "opt", 0o755);
+        assert_eq!(find_ffmpeg(Some(&path), &candidates), Some(installed));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn format_whitelist_names_are_all_real_demuxer_aliases() {
+        crate::require::ffmpeg();
         let out = Command::new("ffmpeg")
             .args(["-hide_banner", "-demuxers"])
             .output()

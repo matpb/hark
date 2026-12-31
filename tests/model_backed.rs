@@ -22,14 +22,6 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const JFK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/jfk.wav");
 const SENTENCE: &str = "ask not what your country can do for you";
 
-fn enabled() -> bool {
-    let on = std::env::var("HARK_MODEL_TESTS").is_ok_and(|v| v == "1");
-    if !on {
-        eprintln!("skipped: set HARK_MODEL_TESTS=1 to run model-backed tests");
-    }
-    on
-}
-
 fn normalize(s: &str) -> String {
     s.to_lowercase()
         .chars()
@@ -47,18 +39,33 @@ fn limits() -> DecodeLimits {
     }
 }
 
+/// The registry over the test weights; fails with the reason when one is missing.
 fn registry() -> Registry {
     let mut cfg = Config::default();
     if let Ok(dir) = std::env::var("HARK_TEST_MODELS_DIR") {
         cfg.models.extra_dirs = vec![dir];
     }
-    Registry::from_config(&cfg)
+    let registry = Registry::from_config(&cfg);
+    for (name, found) in [
+        (
+            "large-v3-turbo",
+            registry.resolve_installed("large-v3-turbo").is_ok(),
+        ),
+        (
+            "silero-v5.1.2",
+            registry.locate_file(&cfg.vad.model).is_some(),
+        ),
+    ] {
+        assert!(
+            found,
+            "this test needs the {name} weights in HARK_TEST_MODELS_DIR (default ~/.config/Wspr/models)"
+        );
+    }
+    registry
 }
 
 fn model_ref(registry: &Registry) -> ModelRef {
-    let (entry, path) = registry
-        .resolve_installed("large-v3-turbo")
-        .expect("large-v3-turbo installed in HARK_TEST_MODELS_DIR (default ~/.config/Wspr/models)");
+    let (entry, path) = registry.resolve_installed("large-v3-turbo").unwrap();
     ModelRef { id: entry.id, path }
 }
 
@@ -97,11 +104,8 @@ fn transcribe(samples: &[f32], opts: &DecodeOptions) -> Transcription {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn engine_transcribes_jfk_with_auto_language() {
-    if !enabled() {
-        return;
-    }
     let gpus = enumerate_gpus();
     let engine = {
         let _gate = GATE.blocking_lock();
@@ -130,11 +134,8 @@ fn engine_transcribes_jfk_with_auto_language() {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn dtw_words_are_ordered_and_inside_the_clip() {
-    if !enabled() {
-        return;
-    }
     let out = transcribe(&jfk_samples(), &DecodeOptions::default());
     let words: Vec<_> = out.words().collect();
     assert!(words.len() >= 18, "{} words", words.len());
@@ -154,22 +155,16 @@ fn dtw_words_are_ordered_and_inside_the_clip() {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn engine_returns_empty_for_short_audio_without_loading() {
-    if !enabled() {
-        return;
-    }
     let out = transcribe(&vec![0.0; 8000], &DecodeOptions::default());
     assert_eq!(out.text(), "");
     assert!(out.chunks.is_empty());
 }
 
 #[tokio::test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 async fn http_json_and_text_with_real_engine() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.lock().await;
     let cfg = Config::default();
     let app = router(app_state(cfg, "http", Arc::new(registry())));
@@ -251,11 +246,8 @@ fn long_result() -> &'static (Transcription, f64, String) {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn long_audio_has_absolute_ordered_times_and_the_last_clip() {
-    if !enabled() {
-        return;
-    }
     let (out, speech_end, last_ref) = long_result();
     assert!(out.chunks.len() >= 2, "{:?}", out.chunks);
     let segs = &out.segments;
@@ -289,11 +281,8 @@ fn long_audio_has_absolute_ordered_times_and_the_last_clip() {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn language_detected_on_chunk_one_is_pinned_for_later_chunks() {
-    if !enabled() {
-        return;
-    }
     let (out, _, _) = long_result();
     assert!(out.chunks.len() >= 2);
     assert_eq!(out.chunks[0].language.as_deref(), Some("en"));
@@ -305,11 +294,8 @@ fn language_detected_on_chunk_one_is_pinned_for_later_chunks() {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn near_silence_returns_empty_text_with_vad() {
-    if !enabled() {
-        return;
-    }
     let mut x: u32 = 12345;
     let noise: Vec<f32> = (0..5 * SAMPLE_RATE as usize)
         .map(|_| {
@@ -330,11 +316,8 @@ fn near_silence_returns_empty_text_with_vad() {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn vad_keeps_a_quiet_sentence_after_a_loud_one() {
-    if !enabled() {
-        return;
-    }
     let all = clips();
     let gain = 10f32.powf(-36.0 / 20.0);
     let peak_to = |c: &[f32]| {
@@ -361,11 +344,8 @@ fn vad_keeps_a_quiet_sentence_after_a_loud_one() {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn wav_44k_stereo_decodes_through_ffmpeg_and_transcribes() {
-    if !enabled() {
-        return;
-    }
     let tmp = std::env::temp_dir().join(format!("hark-44k-{}.wav", std::process::id()));
     let status = Command::new("ffmpeg")
         .args([
@@ -382,7 +362,7 @@ fn wav_44k_stereo_decodes_through_ffmpeg_and_transcribes() {
         ])
         .arg(&tmp)
         .status()
-        .unwrap();
+        .expect("this test needs ffmpeg on PATH");
     assert!(status.success());
     let bytes = std::fs::read(&tmp).unwrap();
     let _ = std::fs::remove_file(&tmp);
@@ -461,11 +441,8 @@ async fn vocab_text(app: &axum::Router, x_vocabulary: Option<&str>) -> String {
 }
 
 #[tokio::test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 async fn vocabulary_default_profile_fixes_the_terms_and_none_does_not() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.lock().await;
     let cfg = Config::load(std::path::Path::new(&format!(
         "{FIXTURES}/test-config.toml"
@@ -497,11 +474,8 @@ fn keyword_fields() -> Vec<(&'static str, &'static str)> {
 }
 
 #[tokio::test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 async fn keywords_fix_the_fixture_without_a_profile_like_a_list_prompt() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.lock().await;
     let app = vocab_app("keywords-fixture");
     let keywords = vocab_text_with(&app, Some("none"), &keyword_fields()).await;
@@ -519,11 +493,8 @@ async fn keywords_fix_the_fixture_without_a_profile_like_a_list_prompt() {
 }
 
 #[tokio::test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 async fn keywords_stay_with_their_request_under_concurrency() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.lock().await;
     let app = vocab_app("keywords-concurrent");
     let with = keyword_fields();
@@ -550,11 +521,8 @@ async fn keywords_stay_with_their_request_under_concurrency() {
 }
 
 #[tokio::test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 async fn keywords_over_the_prompt_window_return_400() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.lock().await;
     let app = vocab_app("keywords-window");
     let owned: Vec<String> = (0..100)
@@ -574,11 +542,8 @@ async fn keywords_over_the_prompt_window_return_400() {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn an_oversized_vocabulary_is_truncated_by_token_count_and_still_transcribes() {
-    if !enabled() {
-        return;
-    }
     let vocabulary: Vec<String> = (0..600).map(|i| format!("Termword{i}")).collect();
     let opts = DecodeOptions {
         vocabulary,
@@ -750,11 +715,8 @@ fn scheduler_run(states: usize) {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn dictation_stays_fast_during_a_30_minute_batch_job() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.blocking_lock();
     scheduler_run(2);
     scheduler_run(1);
@@ -825,11 +787,8 @@ fn vad_overlap_run(states: usize) {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn dictation_stays_fast_while_a_batch_request_runs_its_vad() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.blocking_lock();
     vad_overlap_run(2);
     vad_overlap_run(1);
@@ -905,11 +864,8 @@ fn ten_minute_clip() -> (Vec<f32>, String) {
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn a_looped_chunk_is_re_decoded_so_the_ten_minute_clip_stays_under_3_5_percent_wer() {
-    if !enabled() {
-        return;
-    }
     let (samples, reference) = ten_minute_clip();
     assert!(samples.len() as f64 / f64::from(SAMPLE_RATE) > 600.0);
     let opts = DecodeOptions {
@@ -935,11 +891,8 @@ fn a_looped_chunk_is_re_decoded_so_the_ten_minute_clip_stays_under_3_5_percent_w
 }
 
 #[test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 fn unload_releases_vulkan_devices_and_reload_transcribes_again() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.blocking_lock();
     let engine = new_engine();
     let model = model_ref(&registry());
@@ -992,11 +945,8 @@ async fn post_jfk(app: axum::Router, priority: &'static str) -> (u16, String) {
 }
 
 #[tokio::test]
-#[ignore = "needs large-v3-turbo weights"]
+#[ignore = "needs the large-v3-turbo and silero-v5.1.2 weights"]
 async fn device_recycles_under_concurrent_mixed_load_without_failing_requests() {
-    if !enabled() {
-        return;
-    }
     let _gate = GATE.lock().await;
     let mut cfg = Config::default();
     cfg.engine.recycle_after_chunks = 3;

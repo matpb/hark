@@ -186,14 +186,15 @@ pub fn hash_verdict(what: &str, file: &Path, expected: &str, actual: &str) -> Ve
     }
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
+fn run(cmd: impl AsRef<Path>, args: &[&str]) -> Result<String, String> {
+    let cmd = cmd.as_ref();
     let out = Command::new(cmd)
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+        .map_err(|e| format!("cannot run {}: {e}", cmd.display()))?;
     if !out.status.success() {
-        return Err(format!("{cmd} exited with {}", out.status));
+        return Err(format!("{} exited with {}", cmd.display(), out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -213,8 +214,20 @@ const FFMPEG_HINT: &str =
     "use your package manager, for example apt install ffmpeg or dnf install ffmpeg";
 
 fn check_ffmpeg() -> Verdict {
-    match run("ffmpeg", &["-hide_banner", "-version"]) {
-        Ok(out) => Verdict::Ok(out.lines().next().unwrap_or("ffmpeg").to_string()),
+    ffmpeg_verdict(&crate::audio::ffmpeg_program())
+}
+
+/// Runs `program -version`; the line names its path, unless it is the bare name the system resolves.
+fn ffmpeg_verdict(program: &Path) -> Verdict {
+    match run(program, &["-hide_banner", "-version"]) {
+        Ok(out) => {
+            let version = out.lines().next().unwrap_or("ffmpeg");
+            Verdict::Ok(if program == Path::new("ffmpeg") {
+                version.to_string()
+            } else {
+                format!("{} ({version})", program.display())
+            })
+        }
         Err(e) => Verdict::Fail(format!("{e}; install ffmpeg ({FFMPEG_HINT})")),
     }
 }
@@ -1057,33 +1070,76 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn probe_runs_a_script_and_kills_a_hanging_one() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("hark-probe-{}", std::process::id()));
+    fn the_ffmpeg_line_shows_the_path_of_the_program() {
+        crate::require::ffmpeg();
+        let dir = std::env::temp_dir().join(format!("hark-ffmpeg-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let write = |name: &str, body: &str| {
+        // A link, not a written script: executing a file just written can hit "text file busy".
+        let link = dir.join("ffmpeg");
+        std::os::unix::fs::symlink(crate::audio::ffmpeg_program(), &link).unwrap();
+        let out = run(&link, &["-hide_banner", "-version"]).unwrap();
+        let version = out.lines().next().unwrap();
+        assert!(version.starts_with("ffmpeg version "), "{version}");
+        assert_eq!(
+            ffmpeg_verdict(&link),
+            Verdict::Ok(format!("{} ({version})", link.display()))
+        );
+        let gone = dir.join("gone/ffmpeg");
+        assert_eq!(
+            ffmpeg_verdict(&gone),
+            Verdict::Fail(format!(
+                "cannot run {}: No such file or directory (os error 2); install ffmpeg ({FFMPEG_HINT})",
+                gone.display()
+            ))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_checks_the_ffmpeg_the_decoder_starts() {
+        crate::require::ffmpeg();
+        let program = crate::audio::ffmpeg_program();
+        assert!(program.is_absolute(), "{}", program.display());
+        let row = check_ffmpeg();
+        let start = format!("{} (ffmpeg version ", program.display());
+        assert!(
+            matches!(&row, Verdict::Ok(m) if m.starts_with(&start)),
+            "{row:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_runs_a_script_and_kills_a_hanging_one() {
+        let dir = std::env::temp_dir().join(format!("hark-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Links to a committed script: a script written here could still be open for writing in a
+        // process another test just forked, and running it would fail with "Text file busy".
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fake-probe-helper.sh"
+        );
+        let link = |name: &str| {
             let p = dir.join(name);
-            std::fs::write(&p, body).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(fixture, &p).unwrap();
             p
         };
-        let good = write(
-            "good",
-            "#!/bin/sh\necho '{\"type\":\"error\",\"code\":\"usage\"}'\necho oops >&2\nexit 2\n",
-        );
-        let probe = probe_helper(&good, Duration::from_secs(5));
+        let limit = Duration::from_secs(30);
+        let good = link("good");
+        let probe = probe_helper(&good, limit);
         assert!(
             matches!(&probe, HelperProbe::Exited { code: Some(2), error_code: Some(c), .. } if c == "usage")
         );
         assert!(matches!(helper_verdict(&good, &probe), Verdict::Ok(_)));
-        let bad = write("bad", "#!/bin/sh\necho 'loader broke' >&2\nexit 127\n");
         assert!(matches!(
-            probe_helper(&bad, Duration::from_secs(5)),
+            probe_helper(&link("bad"), limit),
             HelperProbe::Exited { code: Some(127), stderr_first_line, .. } if stderr_first_line == "loader broke"
         ));
-        let hang = write("hang", "#!/bin/sh\nexec sleep 30\n");
         assert_eq!(
-            probe_helper(&hang, Duration::from_millis(300)),
+            probe_helper(&link("hang"), Duration::from_millis(300)),
             HelperProbe::TimedOut
         );
         assert!(matches!(

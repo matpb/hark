@@ -2,7 +2,6 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,10 +24,8 @@ use hark::scheduler::{ChunkOut, DeviceStatus, StatusReport};
 use hark::server::{AppState, router};
 use hark::vocabulary::VocabularyStore;
 
-const FAKE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/fake-speaker-helper.py"
-);
+mod support;
+
 const DIAR_FILE: &str = "Nemotron-3-Diarization.q8_0.gguf";
 
 /// Slot 1 speaks first (letter A), slot 0 second (letter B).
@@ -92,8 +89,10 @@ struct Eng {
     hold: AtomicBool,
     /// Chunks per job.
     spans: usize,
-    /// Chunks from this index on block while `hold` is set; earlier ones take 500 ms.
+    /// Chunks from this index on block while `hold` is set.
     hold_from: usize,
+    /// Chunks before `hold_from` block while this is set.
+    hold_early: AtomicBool,
 }
 
 impl Eng {
@@ -102,6 +101,7 @@ impl Eng {
             hold: AtomicBool::new(hold),
             spans: 1,
             hold_from: 0,
+            hold_early: AtomicBool::new(false),
         }
     }
 }
@@ -133,10 +133,12 @@ impl Transcriber for Eng {
     }
 
     fn run_job_chunk(&self, chunk: &JobChunk) -> Result<ChunkOut, EngineError> {
-        if chunk.index < self.hold_from {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        while self.hold.load(Ordering::SeqCst) && chunk.index >= self.hold_from {
+        let gate = if chunk.index < self.hold_from {
+            &self.hold_early
+        } else {
+            &self.hold
+        };
+        while gate.load(Ordering::SeqCst) {
             if chunk.cancel.load(Ordering::SeqCst) {
                 return Err(EngineError::Cancelled);
             }
@@ -198,10 +200,12 @@ struct Rig {
 impl Rig {
     /// Lines the fake helper appended, one per offline start.
     fn starts(&self) -> usize {
-        std::fs::read_to_string(self.dir.join("runs.txt"))
-            .unwrap_or_default()
-            .lines()
-            .count()
+        helper_runs(&self.dir)
+    }
+
+    /// Lets every pass held by `FAKE_HOLD` answer.
+    fn release_pass(&self) {
+        std::fs::write(self.dir.join("release"), b"").unwrap();
     }
 
     fn job_dir(&self, id: &str) -> PathBuf {
@@ -217,21 +221,16 @@ impl Drop for Rig {
 }
 
 fn config(dir: &std::path::Path, o: &Opts) -> Config {
+    support::require_python3();
     let models = dir.join("models");
     std::fs::create_dir_all(&models).unwrap();
     std::fs::write(models.join("ggml-base.bin"), b"x").unwrap();
     std::fs::write(models.join(DIAR_FILE), b"x").unwrap();
     let helper = dir.join("helper.sh");
     if o.helper {
-        let mut script = String::from("#!/bin/sh\n");
         let mut env = vec![("FAKE_RUNS_FILE", dir.join("runs.txt").display().to_string())];
         env.extend(o.env.iter().map(|(k, v)| (*k, v.to_string())));
-        for (k, v) in env {
-            script.push_str(&format!("export {k}='{v}'\n"));
-        }
-        script.push_str(&format!("exec python3 '{FAKE}' \"$@\"\n"));
-        std::fs::write(&helper, script).unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::link_speaker_helper(&helper, &env);
     }
     std::fs::create_dir_all(dir.join("audio")).unwrap();
     std::fs::write(dir.join("audio").join("a.wav"), wav(4.0)).unwrap();
@@ -264,7 +263,18 @@ fn open_manager(
     attach: bool,
     run: bool,
 ) -> Arc<JobManager> {
-    let jobs = JobManager::open(cfg.clone(), registry.clone(), engine.clone()).unwrap();
+    // A child forked by another test can hold the lock of a stopped manager for a moment.
+    let end = Instant::now() + Duration::from_secs(20);
+    let jobs = loop {
+        match JobManager::open(cfg.clone(), registry.clone(), engine.clone()) {
+            Ok(m) => break m,
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+                assert!(Instant::now() < end, "the jobs directory stayed locked");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
     if attach {
         let d = Arc::new(Diarizer::new(cfg.clone(), registry.clone()));
         jobs.set_diarizer(d, tokio::runtime::Handle::current());
@@ -834,37 +844,32 @@ async fn chunks_do_not_wait_for_the_pass_and_the_job_waits_for_it_at_the_end() {
     let r = rig(
         "overlap",
         Opts {
-            env: vec![("FAKE_TURNS", TURNS), ("FAKE_SLEEP", "1.5")],
+            env: vec![("FAKE_TURNS", TURNS), ("FAKE_HOLD", "1")],
             ..Opts::default()
         },
     );
     let id = submit_ok(&r, &[M, ("x_diarize", "true")]).await;
-    let started = Instant::now();
-    let mut overlapped = false;
-    let mut counted = false;
+    // The pass is held: the chunks finish first, and the shared diarizer counts the job's pass.
+    let end = Instant::now() + Duration::from_secs(30);
     loop {
         let (_, v) = call(&r.app, get(&format!("/hark/v1/jobs/{id}"))).await;
+        let (_, s) = call(&r.app, get("/hark/v1/status")).await;
         if v["progress"] == 1.0
             && v["status"] == "running"
             && v["diarization"]["status"] == "running"
+            && s["diarization"]["running"] == 1
         {
-            overlapped = true;
-        }
-        // The shared diarizer counts the job's pass.
-        let (_, s) = call(&r.app, get("/hark/v1/status")).await;
-        if s["diarization"]["running"] == 1 {
-            counted = true;
-        }
-        if v["status"] == "succeeded" {
-            assert_eq!(v["diarization"]["status"], "succeeded", "{v}");
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(20), "{v}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(Instant::now() < end, "{v} {s}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(overlapped, "the chunks should finish before the pass does");
-    assert!(counted, "the status object should count the job's pass");
-    assert!(started.elapsed() >= Duration::from_millis(1400));
+    // A job that does not wait for its pass would be over by now.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.jobs.get(&id).unwrap().status, Status::Running);
+    r.release_pass();
+    let v = wait_job(&r, &id, "succeeded").await;
+    assert_eq!(v["diarization"]["status"], "succeeded", "{v}");
     assert_eq!(r.state.diarizer.status_json()["running"], 0);
 }
 
@@ -874,12 +879,16 @@ async fn cancel_does_not_wait_for_the_pass_and_delete_removes_the_turns() {
         "cancel",
         Opts {
             hold: true,
-            env: vec![("FAKE_TURNS", TURNS), ("FAKE_SLEEP", "3")],
+            env: vec![("FAKE_TURNS", TURNS), ("FAKE_HOLD", "1")],
             ..Opts::default()
         },
     );
     let id = submit_ok(&r, &[M, ("x_diarize", "true")]).await;
     wait_job(&r, &id, "running").await;
+    wait_for("the pass to start", || {
+        r.state.diarizer.status_json()["running"] == 1
+    })
+    .await;
     let t = Instant::now();
     let (st, v) = call(
         &r.app,
@@ -894,8 +903,10 @@ async fn cancel_does_not_wait_for_the_pass_and_delete_removes_the_turns() {
     r.engine.hold.store(false, Ordering::SeqCst);
     let id2 = submit_ok(&r, &[M]).await;
     wait_job(&r, &id2, "succeeded").await;
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    // Waiting for the held pass would take its 60 s limit.
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     assert_eq!(r.jobs.get(&id).unwrap().status, Status::Cancelled);
+    r.release_pass();
 
     // A finished speaker job: delete takes diarization.json with the directory.
     let id3 = submit_ok(&r, &[M, ("x_diarize", "true")]).await;
@@ -937,7 +948,7 @@ async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// D21: a restart after `diarization.json` was written reuses it; the helper starts once.
+/// A restart after `diarization.json` was written reuses it; the helper starts once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_after_the_pass_reuses_diarization_json_and_starts_the_helper_once() {
     let dir = scratch("d21");
@@ -950,6 +961,7 @@ async fn a_restart_after_the_pass_reuses_diarization_json_and_starts_the_helper_
     let engine = Arc::new(Eng {
         spans: 2,
         hold_from: 1,
+        hold_early: AtomicBool::new(true),
         ..Eng::new(true)
     });
     let audio = dir.join("audio").join("a.wav").display().to_string();
@@ -960,7 +972,14 @@ async fn a_restart_after_the_pass_reuses_diarization_json_and_starts_the_helper_
         .submit(id.clone(), speaker_options(), Source::Path { path: audio })
         .unwrap();
     let file = dir.join("jobs").join(&id).join("diarization.json");
-    // Chunk 1 is held, so the job stops there after the pass stored its turns.
+    // The job stores the turns between two chunks, so chunk 0 is held until the pass task has ended.
+    let tasks = tokio::runtime::Handle::current().metrics();
+    wait_for("the speaker pass", || {
+        helper_runs(&dir) == 1 && tasks.num_alive_tasks() == 0
+    })
+    .await;
+    engine.hold_early.store(false, Ordering::SeqCst);
+    // Chunk 1 is held, so the job stops there with the turns stored.
     wait_for("diarization.json", || {
         file.exists() && first.get(&id).unwrap().status == Status::Running
     })
@@ -969,13 +988,7 @@ async fn a_restart_after_the_pass_reuses_diarization_json_and_starts_the_helper_
     first.stop();
     drop(first);
     assert_eq!(first_status(&dir, &id), "running");
-    let starts = |d: &std::path::Path| {
-        std::fs::read_to_string(d.join("runs.txt"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    assert_eq!(starts(&dir), 1);
+    assert_eq!(helper_runs(&dir), 1);
 
     engine.hold.store(false, Ordering::SeqCst);
     let second = open_manager(&cfg, &registry, &engine, true, true);
@@ -988,12 +1001,24 @@ async fn a_restart_after_the_pass_reuses_diarization_json_and_starts_the_helper_
     let rec = second.get(&id).unwrap();
     let d = rec.diarization.unwrap();
     assert_eq!(d.speakers, Some(2));
-    assert_eq!(starts(&dir), 1, "the helper ran again after the restart");
+    assert_eq!(
+        helper_runs(&dir),
+        1,
+        "the helper ran again after the restart"
+    );
     assert_eq!(std::fs::read(&file).unwrap(), written);
     let turns = second.diarization(&id).unwrap();
     assert_eq!(turns.turns.len(), 2);
     second.stop();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lines the fake helper appended under `dir`, one per offline start.
+fn helper_runs(dir: &std::path::Path) -> usize {
+    std::fs::read_to_string(dir.join("runs.txt"))
+        .unwrap_or_default()
+        .lines()
+        .count()
 }
 
 fn first_status(dir: &std::path::Path, id: &str) -> String {
@@ -1020,8 +1045,7 @@ async fn a_restart_before_the_pass_wrote_its_turns_runs_it_again() {
         path: dir.join("audio").join("a.wav").display().to_string(),
     };
     first.submit(id.clone(), speaker_options(), source).unwrap();
-    let runs = dir.join("runs.txt");
-    wait_for("the first helper start", || runs.exists()).await;
+    wait_for("the first helper start", || helper_runs(&dir) == 1).await;
     first.stop();
     drop(first);
     let file = dir.join("jobs").join(&id).join("diarization.json");
@@ -1040,8 +1064,7 @@ async fn a_restart_before_the_pass_wrote_its_turns_runs_it_again() {
         second.get(&id).unwrap().diarization.unwrap().speakers,
         Some(2)
     );
-    let starts = std::fs::read_to_string(&runs).unwrap().lines().count();
-    assert_eq!(starts, 2);
+    assert_eq!(helper_runs(&dir), 2);
     second.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

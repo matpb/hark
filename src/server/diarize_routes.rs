@@ -1,4 +1,4 @@
-//! `/hark/v1/diarize/sessions` and `/hark/v1/embed`: live speaker turns and voiceprints. Every error is a 400.
+//! `/hark/v1/diarize`, its sessions and `/hark/v1/embed`. Errors are 400, or 403 (path), 413 and 429 (uploads), 500.
 
 use axum::Json;
 use axum::body::{Body, to_bytes};
@@ -135,6 +135,11 @@ pub(super) async fn embed(
     {
         match field.name() {
             Some("file") => {
+                let _permit = state
+                    .uploads
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| super::too_many_uploads())?;
                 file =
                     Some(field.bytes().await.map_err(|e| {
                         bad_form(format!("cannot read the file: {}", e.body_text()))

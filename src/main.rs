@@ -44,7 +44,7 @@ enum Command {
         model: Option<String>,
         #[arg(long)]
         language: Option<String>,
-        /// json, text (default), srt, vtt or verbose_json.
+        /// json, text (default), srt, vtt, verbose_json, or diarized_json through the daemon.
         #[arg(long)]
         format: Option<String>,
         #[arg(long)]
@@ -76,7 +76,7 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Check ffmpeg, Vulkan devices, models, config, port and the systemd unit.
+    /// Check ffmpeg, config, GPU, models, helpers, port and service; exit 1 on any FAIL.
     Doctor {
         /// Config file to check.
         #[arg(long)]

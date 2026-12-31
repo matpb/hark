@@ -1,5 +1,5 @@
 //! Security and operations hardening: each test starts the real `hark` binary.
-//! Tests that need weights or a GPU run with `HARK_MODEL_TESTS=1`; the rest always run.
+//! Tests that need weights or a GPU are ignored by default (`--include-ignored`); the rest always run.
 
 #![cfg(target_os = "linux")]
 
@@ -75,18 +75,26 @@ fn a_second_serve_on_the_same_jobs_dir_refuses_and_leaves_a_running_job_untouche
 
     let dir = scratch("lock-b");
     std::fs::create_dir_all(dir.join("models")).unwrap();
-    let cfg = config_text(
-        &dir,
-        &format!("127.0.0.1:{}", free_port()),
-        "",
-        "[engine]\npreload = false\n",
-        "[]",
-    )
-    .replace(
-        &format!("dir = \"{}/jobs\"", dir.display()),
-        &format!("dir = \"{}\"", jobs.display()),
-    );
-    let (refused, log) = refuses(&dir, &cfg);
+    // Another process can take the port first; that refusal says nothing about the jobs dir.
+    let mut attempts = 0;
+    let (refused, log) = loop {
+        let cfg = config_text(
+            &dir,
+            &format!("127.0.0.1:{}", free_port()),
+            "",
+            "[engine]\npreload = false\n",
+            "[]",
+        )
+        .replace(
+            &format!("dir = \"{}/jobs\"", dir.display()),
+            &format!("dir = \"{}\"", jobs.display()),
+        );
+        let (refused, log) = refuses(&dir, &cfg);
+        attempts += 1;
+        if attempts == 5 || !log.contains("is already in use") {
+            break (refused, log);
+        }
+    };
     assert!(refused, "the second daemon started:\n{log}");
     assert!(log.contains("in use by another hark process"), "{log}");
     assert_eq!(
@@ -237,9 +245,13 @@ fn a_symlinked_key_file_is_refused_at_start() {
 /// A directory with an `ffmpeg` that sleeps forever, standing in for a slow decode.
 fn slow_ffmpeg_path(marker: &str) -> String {
     let bin = scratch(&format!("slowbin-{marker}"));
-    let script = bin.join("ffmpeg");
-    std::fs::write(&script, format!("#!/bin/sh\nexec sleep {marker}\n")).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A link to a committed script: one written here could fail to run with "Text file busy".
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake-slow-ffmpeg.sh"
+    );
+    std::fs::write(bin.join("marker"), format!("{marker}\n")).unwrap();
+    std::os::unix::fs::symlink(fixture, bin.join("ffmpeg")).unwrap();
     format!(
         "{}:{}",
         bin.display(),
@@ -258,6 +270,15 @@ fn sleeping(marker: &str) -> bool {
                 text.starts_with("sleep ") && text.contains(marker)
             })
         })
+}
+
+/// Waits for the decode child, which starts some time after the job reads `running`.
+fn wait_sleeping(marker: &str) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !sleeping(marker) {
+        assert!(Instant::now() < end, "the decode is not running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn submit_slow_job(d: &Daemon, media: &Path) -> String {
@@ -315,8 +336,7 @@ fn sigterm_during_a_slow_decode_exits_promptly_and_the_job_stays_recoverable() {
     let mut d = slow_decode_daemon("slowdecode", &media, "6173");
     let id = submit_slow_job(&d, &media);
     wait_status(&d, &id, "running");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(sleeping("6173"), "the decode is not running");
+    wait_sleeping("6173");
     // SAFETY: signalling the child this test spawned.
     unsafe { libc::kill(d.child.id() as i32, libc::SIGTERM) };
     let started = Instant::now();
@@ -377,8 +397,7 @@ fn deleting_a_job_in_the_decode_step_kills_ffmpeg() {
     let d = slow_decode_daemon("slowdelete", &media, "6174");
     let id = submit_slow_job(&d, &media);
     wait_status(&d, &id, "running");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(sleeping("6174"));
+    wait_sleeping("6174");
     let r = finish(
         agent()
             .delete(&d.url(&format!("/hark/v1/jobs/{id}")))
@@ -398,10 +417,8 @@ fn deleting_a_job_in_the_decode_step_kills_ffmpeg() {
 
 /// The port accepts connections and SIGTERM is handled while the model is still loading; READY comes last.
 #[test]
+#[ignore = "needs the base weights"]
 fn the_socket_is_bound_before_the_preload_and_ready_follows_the_model() {
-    if !model_tests_enabled() {
-        return;
-    }
     let dir = scratch("ready");
     std::fs::create_dir_all(dir.join("models")).unwrap();
     let sock_path = dir.join("notify.sock");
@@ -416,16 +433,13 @@ fn the_socket_is_bound_before_the_preload_and_ready_follows_the_model() {
         "[engine]\ndefault_model = \"base\"\nstates = 1\npreload = true\n",
         &models_extra_dirs(),
     );
-    let child = spawn(
-        &dir,
+    let d = spawn_bound(
+        dir,
+        port,
         &cfg,
         &[("NOTIFY_SOCKET", sock_path.display().to_string())],
     );
-    let d = Daemon {
-        child,
-        port,
-        dir: dir.clone(),
-    };
+    let port = d.port;
     let log_of = |d: &Daemon| d.log();
     let bound_at = Instant::now();
     loop {
@@ -466,12 +480,12 @@ fn ready_is_still_sent_when_the_default_model_is_missing() {
         .unwrap();
     let port = free_port();
     let cfg = config_text(&dir, &format!("127.0.0.1:{port}"), "", "", "[]");
-    let child = spawn(
-        &dir,
+    let d = spawn_bound(
+        dir,
+        port,
         &cfg,
         &[("NOTIFY_SOCKET", sock_path.display().to_string())],
     );
-    let d = Daemon { child, port, dir };
     let mut buf = [0u8; 64];
     let n = sock.recv(&mut buf).expect("READY even without a model");
     assert_eq!(&buf[..n], b"READY=1");

@@ -325,6 +325,16 @@ struct Run {
     text: String,
 }
 
+/// Where a later run's text starts: after the last whitespace between the word at `prev` and its first word
+/// at `at`, so leading symbols stay with that word. Without whitespace there it starts at the word.
+fn run_start(text: &str, prev: usize, at: usize) -> usize {
+    text[prev..at]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(at, |(i, c)| prev + i + c.len_utf8())
+}
+
 /// The runs of one whisper segment. Text comes from the segment's own text, so punctuation and spacing stay.
 fn runs_of(seg: &SpokenSegment) -> Vec<Run> {
     if !seg.from_words {
@@ -366,8 +376,10 @@ fn runs_of(seg: &SpokenSegment) -> Vec<Run> {
         out.retain(|r| !r.text.is_empty());
         return out;
     }
-    // (letter, start, end, position of first located word) per run after merging.
-    let mut runs: Vec<(String, f64, f64, Option<usize>)> = Vec::new();
+    // (letter, start, end, offset in the text) per run after merging.
+    let mut runs: Vec<(String, f64, f64, usize)> = Vec::new();
+    // Offset of the last located word seen.
+    let mut last = 0;
     let mut lead: Option<f64> = None;
     let mut i = 0;
     while i < seg.words.len() {
@@ -382,17 +394,24 @@ fn runs_of(seg: &SpokenSegment) -> Vec<Run> {
             (None, Some(prev)) => prev.2 = end,
             (None, None) => lead = lead.or(Some(start)),
             (Some(_), Some(prev)) if prev.0 == *letter => prev.2 = end,
-            (Some(_), _) => runs.push((letter.clone(), lead.take().unwrap_or(start), end, at)),
+            (Some(at), prev) => {
+                let from = prev.map_or(0, |_| run_start(&seg.text, last, at));
+                runs.push((letter.clone(), lead.take().unwrap_or(start), end, from));
+            }
         }
+        last = seg.words[i..=j]
+            .iter()
+            .rev()
+            .find_map(|w| w.at)
+            .unwrap_or(last);
         i = j + 1;
     }
     let mut out = Vec::new();
-    for (k, (letter, start, end, at)) in runs.iter().enumerate() {
-        let from = at.unwrap_or(0);
-        let to = runs.get(k + 1).and_then(|r| r.3).unwrap_or(seg.text.len());
+    for (k, (letter, start, end, from)) in runs.iter().enumerate() {
+        let to = runs.get(k + 1).map_or(seg.text.len(), |r| r.3);
         let text = seg
             .text
-            .get(from..to)
+            .get(*from..to)
             .unwrap_or_default()
             .trim()
             .to_string();
@@ -868,6 +887,114 @@ mod tests {
     fn nothing_located_falls_back_to_joined_words() {
         let r = located(" ...", &[("alpha", "A"), ("beta", "A")]);
         assert_eq!(texts(&r), [("A", "alpha beta")]);
+    }
+
+    /// Speaker output of one segment whose words, stripped of punctuation, carry these letters.
+    fn spoken_from(text: &str, words: &[(&str, &str)]) -> Spoken {
+        let mut seg = SpokenSegment {
+            text: text.into(),
+            words: words
+                .iter()
+                .enumerate()
+                .map(|(i, (w, l))| SpokenWord {
+                    text: (*w).into(),
+                    start: i as f64,
+                    end: i as f64 + 1.0,
+                    letter: (*l).into(),
+                    at: None,
+                })
+                .collect(),
+            from_words: true,
+        };
+        locate_words(&mut seg);
+        Spoken {
+            segments: vec![seg],
+        }
+    }
+
+    #[test]
+    fn symbols_before_the_first_word_reach_every_speaker_format() {
+        for (text, words, want) in [
+            (
+                " -10 degrees tonight.",
+                &["10", "degrees", "tonight"][..],
+                "-10 degrees tonight.",
+            ),
+            (
+                " $500 is the price.",
+                &["500", "is", "the", "price"],
+                "$500 is the price.",
+            ),
+            (
+                " \u{bf}C\u{f3}mo est\u{e1}s?",
+                &["C\u{f3}mo", "est\u{e1}s"],
+                "\u{bf}C\u{f3}mo est\u{e1}s?",
+            ),
+        ] {
+            let words: Vec<(&str, &str)> = words.iter().map(|w| (*w, "A")).collect();
+            let sp = spoken_from(text, &words);
+            let end = words.len();
+            assert_eq!(render_text_speakers(&sp), format!("A: {want}"));
+            assert_eq!(
+                render_srt_speakers(&sp),
+                format!("1\n00:00:00,000 --> 00:00:0{end},000\nA: {want}\n\n")
+            );
+            assert_eq!(
+                render_vtt_speakers(&sp),
+                format!("WEBVTT\n\n00:00:00.000 --> 00:00:0{end}.000\n<v A>{want}\n\n")
+            );
+            let t = Transcription::default();
+            let d = serde_json::to_value(diarized_json(&t, 6.0, Some(&sp))).unwrap();
+            assert_eq!(d["segments"].as_array().unwrap().len(), 1);
+            assert_eq!(d["segments"][0]["text"], want);
+        }
+    }
+
+    #[test]
+    fn a_speaker_change_keeps_the_symbols_with_the_word_they_lead() {
+        let w = [("yes", "A"), ("500", "B"), ("really", "A")];
+        let r = located(" yes, $500 (really)", &w);
+        assert_eq!(texts(&r), [("A", "yes,"), ("B", "$500"), ("A", "(really)")]);
+        let w = [("n\u{e9}", "A"), ("500", "B"), ("vraiment", "A")];
+        let r = located(" n\u{e9},\u{a0}\u{20ac}500\u{3000}\u{ab}vraiment\u{bb}", &w);
+        assert_eq!(
+            texts(&r),
+            [
+                ("A", "n\u{e9},"),
+                ("B", "\u{20ac}500"),
+                ("A", "\u{ab}vraiment\u{bb}")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_speaker_change_inside_a_token_splits_at_the_word() {
+        let r = located(
+            " oh yes\u{2014}no.",
+            &[("oh", "A"), ("yes", "A"), ("no", "B")],
+        );
+        assert_eq!(texts(&r), [("A", "oh yes\u{2014}"), ("B", "no.")]);
+    }
+
+    #[test]
+    fn run_texts_joined_by_a_space_are_the_segment_text() {
+        let text = " \u{2014} -10, $500  (really) \u{bf}C\u{f3}mo\u{a0}est\u{e1}s? \u{ab} oui \u{bb} three.";
+        let cores = ["10", "500", "really", "C\u{f3}mo", "est\u{e1}s", "oui", "3"];
+        let want = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for mask in 0..1u32 << cores.len() {
+            let words: Vec<(&str, &str)> = cores
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (*w, if mask >> i & 1 == 0 { "A" } else { "B" }))
+                .collect();
+            let joined = located(text, &words)
+                .into_iter()
+                .map(|r| r.3)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let joined = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(joined, want, "mask {mask:b}");
+        }
     }
 
     #[test]

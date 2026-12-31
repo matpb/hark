@@ -16,7 +16,8 @@ use transcribe_cpp::{
     TranscriptStyle, devices, init_backends_with,
 };
 
-const USAGE: &str = "usage: asr-helper --model PATH --device DEVICE | --version";
+const USAGE: &str =
+    "usage: asr-helper --model PATH --device DEVICE [--device-ordinal N] | --version";
 const WARM_UP_SAMPLES: usize = 16_000;
 
 struct Cohere {
@@ -44,14 +45,18 @@ fn run_options(language: Option<&str>) -> RunOptions {
 
 enum Args {
     Version,
-    Serve { model: PathBuf, device: String },
+    Serve {
+        model: PathBuf,
+        device: String,
+        ordinal: usize,
+    },
 }
 
 fn parse_args(args: Vec<OsString>) -> Option<Args> {
     if args == ["--version"] {
         return Some(Args::Version);
     }
-    let (mut model, mut device) = (None, None);
+    let (mut model, mut device, mut ordinal) = (None, None, None);
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let value = args.next()?;
@@ -61,12 +66,16 @@ fn parse_args(args: Vec<OsString>) -> Option<Args> {
         match flag.to_str()? {
             "--model" if model.is_none() => model = Some(PathBuf::from(value)),
             "--device" if device.is_none() => device = Some(value.into_string().ok()?),
+            "--device-ordinal" if ordinal.is_none() => {
+                ordinal = Some(value.to_str()?.parse().ok()?);
+            }
             _ => return None,
         }
     }
     Some(Args::Serve {
         model: model?,
         device: device?,
+        ordinal: ordinal.unwrap_or(0),
     })
 }
 
@@ -86,7 +95,7 @@ fn load_failure(error: Error) -> Failure {
 }
 
 /// The backend and exact device to load on. For `cpu` no GPU driver is loaded.
-fn select_device(wanted: &str) -> Result<ModelOptions, Failure> {
+fn select_device(wanted: &str, ordinal: usize) -> Result<ModelOptions, Failure> {
     let backend = if wanted == "cpu" {
         Backend::Cpu
     } else {
@@ -102,8 +111,8 @@ fn select_device(wanted: &str) -> Result<ModelOptions, Failure> {
         let pairs = found
             .iter()
             .map(|d| (d.kind.as_str(), d.description.as_str()));
-        let index = find_device(pairs, wanted).ok_or_else(|| {
-            let message = format!("no Vulkan device is described as {wanted:?}");
+        let index = find_device(pairs, wanted, ordinal).ok_or_else(|| {
+            let message = format!("no Vulkan device {ordinal} is described as {wanted:?}");
             ("device_unavailable", message)
         })?;
         options.device = Some(found.swap_remove(index));
@@ -112,8 +121,8 @@ fn select_device(wanted: &str) -> Result<ModelOptions, Failure> {
 }
 
 /// Loads and warms the model; returns it with load and warm-up times in milliseconds.
-fn start(model: &Path, device: &str) -> Result<(Cohere, u64, u64), Failure> {
-    let options = select_device(device)?;
+fn start(model: &Path, device: &str, ordinal: usize) -> Result<(Cohere, u64, u64), Failure> {
+    let options = select_device(device, ordinal)?;
     let clock = Instant::now();
     let model = Model::load_with(model, &options).map_err(load_failure)?;
     let languages = model.capabilities().map_err(load_failure)?.languages;
@@ -178,8 +187,12 @@ fn main() {
         quit(101);
     }));
 
-    let (model, device) = match parse_args(std::env::args_os().skip(1).collect()) {
-        Some(Args::Serve { model, device }) => (model, device),
+    let (model, device, ordinal) = match parse_args(std::env::args_os().skip(1).collect()) {
+        Some(Args::Serve {
+            model,
+            device,
+            ordinal,
+        }) => (model, device, ordinal),
         Some(Args::Version) => {
             println!(
                 "asr-helper {} protocol {PROTOCOL}",
@@ -199,7 +212,7 @@ fn main() {
             quit(1);
         }
     };
-    let (line, engine) = match unless_hung_up(|| start(&model, &device)) {
+    let (line, engine) = match unless_hung_up(|| start(&model, &device, ordinal)) {
         Ok((engine, load_ms, warm_ms)) => (
             hello_line(&device, &engine.languages, load_ms, warm_ms),
             Some(engine),

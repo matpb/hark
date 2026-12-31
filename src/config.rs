@@ -603,6 +603,52 @@ mod tests {
     }
 
     #[test]
+    fn example_config_sets_no_per_os_key_and_shows_every_diarization_key() {
+        let text = include_str!("../scripts/config.example.toml");
+        assert_eq!(Config::from_toml(text).unwrap(), Config::default());
+        let set: toml::Table = toml::from_str(text).unwrap();
+        let per_os = [
+            ("models", "dir"),
+            ("models", "extra_dirs"),
+            ("jobs", "dir"),
+            ("diarization", "helper"),
+        ];
+        for (table, key) in per_os {
+            let value = set.get(table).and_then(|t| t.get(key));
+            assert_eq!(value, None, "{table}.{key} must stay commented out");
+        }
+        let shown = text
+            .replace("\n# dir = ", "\ndir = ")
+            .replace("\n# extra_dirs = ", "\nextra_dirs = ")
+            .replace("\n# helper = ", "\nhelper = ");
+        let table: toml::Table = toml::from_str(&shown).unwrap();
+        for (name, key) in per_os {
+            assert!(table[name].get(key).is_some(), "{name}.{key} is not shown");
+        }
+        let diarization: Vec<&str> = table["diarization"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            diarization,
+            [
+                "device",
+                "enabled",
+                "helper",
+                "lease_secs",
+                "max_audio_secs",
+                "max_concurrent",
+                "model",
+                "voiceprint_model",
+            ]
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(Config::from_toml(&shown).unwrap(), Config::default());
+    }
+
+    #[test]
     fn diarization_is_off_by_default_and_keys_are_optional() {
         let d = Config::from_toml("").unwrap().diarization;
         assert!(!d.enabled);

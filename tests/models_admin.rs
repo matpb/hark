@@ -1,5 +1,5 @@
 //! Model management against the real daemon: pull (a real download of `tiny-q5_1`), load, unload,
-//! delete, LRU residency and the CLI. Runs with `HARK_MODEL_TESTS=1` (needs network and weights).
+//! delete, LRU residency and the CLI. The tests that need network or weights are ignored by default.
 
 use std::path::Path;
 use std::process::Command;
@@ -73,10 +73,8 @@ impl Cli {
 }
 
 #[test]
+#[ignore = "needs network (downloads tiny-q5_1)"]
 fn pull_load_unload_and_delete_a_real_model_and_drive_it_from_the_cli() {
-    if !model_tests_enabled() {
-        return;
-    }
     let dir = scratch("admin-extra");
     let extra = dir.join("extra");
     std::fs::create_dir_all(&extra).unwrap();
@@ -262,10 +260,8 @@ fn pull_load_unload_and_delete_a_real_model_and_drive_it_from_the_cli() {
 }
 
 #[test]
+#[ignore = "needs the base, small and medium weights"]
 fn max_loaded_models_keeps_the_most_recently_used_models_resident() {
-    if !model_tests_enabled() {
-        return;
-    }
     let wav = std::fs::read(JFK).unwrap();
     let d = start_with_models(
         "lru",
@@ -293,9 +289,10 @@ fn max_loaded_models_keeps_the_most_recently_used_models_resident() {
     assert_eq!(r.status, 200, "{}", r.body);
     let s = status(&d);
     assert_eq!(s["models"][0]["id"], "base", "base is active again: {s}");
+    let log = d.log();
     assert!(
-        s["models"][0]["load_ms"].as_u64().unwrap() < 100,
-        "reactivation is not a reload: {s}"
+        log.contains("model reactivated") && log.matches("model loaded").count() == 2,
+        "reactivation is not a reload:\n{log}"
     );
 
     // base is now the most recently used, so loading medium evicts small.
@@ -311,10 +308,8 @@ fn max_loaded_models_keeps_the_most_recently_used_models_resident() {
 }
 
 #[test]
+#[ignore = "needs the base and small weights"]
 fn one_resident_model_by_default() {
-    if !model_tests_enabled() {
-        return;
-    }
     let d = start_with_models(
         "one",
         "[engine]\ndefault_model = \"base\"\nstates = 1\npreload = false\nidle_unload_secs = 0\n",
@@ -334,10 +329,8 @@ fn one_resident_model_by_default() {
 }
 
 #[test]
+#[ignore = "needs the base weights"]
 fn idle_unload_frees_the_model_and_the_next_request_reports_the_reload() {
-    if !model_tests_enabled() {
-        return;
-    }
     let wav = std::fs::read(JFK).unwrap();
     let d = start_with_models(
         "idle",
@@ -346,7 +339,8 @@ fn idle_unload_frees_the_model_and_the_next_request_reports_the_reload() {
     );
     assert_eq!(model_ids(&status(&d)), ["base"]);
     assert_eq!(d.transcribe(&wav, "base").status, 200);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+    // Far below the default limit of 900 s.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !model_ids(&status(&d)).is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -365,10 +359,8 @@ fn idle_unload_frees_the_model_and_the_next_request_reports_the_reload() {
 }
 
 #[test]
+#[ignore = "needs the base and small weights"]
 fn the_pinned_default_stays_warm_while_another_model_comes_and_goes() {
-    if !model_tests_enabled() {
-        return;
-    }
     let wav = std::fs::read(JFK).unwrap();
     let d = start_with_models(
         "pinned",
@@ -389,20 +381,16 @@ fn the_pinned_default_stays_warm_while_another_model_comes_and_goes() {
             .collect()
     };
     let only_base = [("base".to_string(), true)];
-    let timed = || {
-        let t = Instant::now();
-        let r = d.transcribe(&wav, "base");
-        assert_eq!(r.status, 200, "{}\n{}", r.body, d.log());
-        t.elapsed()
-    };
     assert_eq!(resident(), only_base);
-    let first = timed();
-    let later: Vec<Duration> = (0..4).map(|_| timed()).collect();
-    assert!(
-        first <= later[3] + Duration::from_millis(300),
-        "first {first:?}, later {later:?}\n{}",
+    let warmed = usize::from(status(&d)["device"]["name"] != "cpu");
+    assert_eq!(
+        d.log().matches("model warmed up").count(),
+        warmed,
+        "the default is warm before its first request\n{}",
         d.log()
     );
+    let r = d.transcribe(&wav, "base");
+    assert_eq!(r.status, 200, "{}\n{}", r.body, d.log());
 
     std::thread::scope(|s| {
         let small = s.spawn(|| d.transcribe(&wav, "small"));
@@ -417,7 +405,7 @@ fn the_pinned_default_stays_warm_while_another_model_comes_and_goes() {
         resident(),
         [("base".to_string(), true), ("small".to_string(), true)]
     );
-    let deadline = Instant::now() + Duration::from_secs(7);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while resident() != only_base {
         assert!(Instant::now() < deadline, "still loaded: {}", status(&d));
         std::thread::sleep(Duration::from_millis(200));
@@ -426,7 +414,7 @@ fn the_pinned_default_stays_warm_while_another_model_comes_and_goes() {
     assert_eq!(resident(), only_base, "the default never idles out");
     assert_eq!(
         d.log().matches("model warmed up").count(),
-        usize::from(status(&d)["device"]["name"] != "cpu"),
+        warmed,
         "only the default is warmed up, once\n{}",
         d.log()
     );

@@ -176,14 +176,19 @@ pub fn startup_error_line(code: &str, message: &str) -> String {
     )
 }
 
-/// Index of the first Vulkan device with exactly this description, from (kind, description) pairs.
+/// Index of the Vulkan device number `ordinal`, from 0, among those with exactly this
+/// description, from (kind, description) pairs.
 pub fn find_device<'a>(
     devices: impl IntoIterator<Item = (&'a str, &'a str)>,
     wanted: &str,
+    ordinal: usize,
 ) -> Option<usize> {
     devices
         .into_iter()
-        .position(|(kind, description)| kind == "vulkan" && description == wanted)
+        .enumerate()
+        .filter(|(_, (kind, description))| *kind == "vulkan" && *description == wanted)
+        .nth(ordinal)
+        .map(|(index, _)| index)
 }
 
 /// Writes a diagnostic to stderr; a closed stderr is ignored.

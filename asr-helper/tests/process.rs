@@ -206,13 +206,45 @@ fn bad_arguments_exit_2() {
         &["--model", "m", "--device", "cpu", "--device", "cpu"],
         &["--model=m", "--device=cpu"],
         &["--version", "--fast"],
+        &["--model", "m", "--device", "cpu", "--device-ordinal"],
+        &["--model", "m", "--device", "cpu", "--device-ordinal", ""],
+        &["--model", "m", "--device", "cpu", "--device-ordinal", "-1"],
+        &["--model", "m", "--device", "cpu", "--device-ordinal", "one"],
+        &[
+            "--model",
+            "m",
+            "--device",
+            "cpu",
+            "--device-ordinal",
+            "1",
+            "--device-ordinal",
+            "1",
+        ],
+        &["--model", "m", "--device-ordinal", "1"],
     ] {
         let (code, stdout, stderr) = finish(spawn(Command::new(HELPER).args(args)), b"");
         assert_eq!((code, stdout.as_str()), (Some(2), ""), "{args:?}");
         assert!(
-            stderr.contains("usage: asr-helper --model PATH --device DEVICE"),
+            stderr.contains("usage: asr-helper --model PATH --device DEVICE [--device-ordinal N]"),
             "{stderr:?}"
         );
+    }
+}
+
+fn a_device_ordinal_is_accepted() {
+    for ordinal in ["0", "1"] {
+        let child = spawn(Command::new(HELPER).args([
+            "--model",
+            "/nonexistent/model.gguf",
+            "--device",
+            "cpu",
+            "--device-ordinal",
+            ordinal,
+        ]));
+        let (code, stdout, stderr) = wait(child);
+        assert_eq!(code, Some(4), "{stderr}");
+        let expected = r#"{"type":"error","code":"model_unavailable","message":""#;
+        assert!(stdout.starts_with(expected), "{stdout:?}");
     }
 }
 
@@ -310,7 +342,8 @@ fn main() {
         Ok("parent") => short_lived_parent(&std::env::args().nth(1).unwrap()),
         _ => {}
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 9] = [
+        ("a_device_ordinal_is_accepted", a_device_ordinal_is_accepted),
         ("noise_stays_off_the_protocol", noise_stays_off_the_protocol),
         (
             "eof_during_a_run_exits_0_within_a_second",

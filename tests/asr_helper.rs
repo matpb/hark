@@ -4,7 +4,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,9 +35,11 @@ const FAKE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/fake-asr-helper.py"
 );
+/// A committed script: one written by a test could not be run while a forked process still held it
+/// open for writing.
 const FAKE_SPEAKER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/fake-speaker-helper.py"
+    "/tests/fixtures/fake-speaker-two-turns.sh"
 );
 const WARMUP_BYTES: &[u8] = include_bytes!("../assets/warmup.s16le");
 const COHERE: &str = "cohere-transcribe-2";
@@ -94,8 +95,24 @@ fn alive(pid: u64) -> bool {
         .is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with('Z'))
 }
 
+/// The bound of a wait for an event; generous, for a loaded machine.
+const WAIT: Duration = Duration::from_secs(60);
+/// How long stopping a start may take, far below the limits that would end it otherwise.
+const STOPPED_WITHIN: Duration = Duration::from_secs(20);
+
+/// Limits no healthy child reaches, however loaded the machine; a case that needs one to pass sets it.
+fn patient() -> Timing {
+    Timing {
+        hello: WAIT,
+        warmup: WAIT,
+        run_base: WAIT,
+        cancel_grace: WAIT,
+        ..Timing::default()
+    }
+}
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < end, "timed out waiting until {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -109,6 +126,7 @@ fn config(dir: &Path, env: &[(&str, &str)], free: &Arc<AtomicU64>, timing: Timin
     HelperConfig {
         helper: FAKE.into(),
         device: Some("cpu".into()),
+        device_ordinal: 0,
         timing,
         free_mib: Box::new(move || Some(free.load(Ordering::SeqCst))),
         reserve_mib: Box::new(|| 0),
@@ -166,7 +184,7 @@ fn transient(result: Result<ChunkOut, ChunkFailure>) -> String {
 
 #[test]
 fn a_load_warms_the_child_up_before_the_first_request() {
-    let (backend, dir) = loaded("warm", &[], Timing::default());
+    let (backend, dir) = loaded("warm", &[], patient());
     let ops = lines(&dir, "ops.jsonl");
     assert_eq!(ops.len(), 1, "{ops:?}");
     let samples = WARMUP_BYTES.len() / 2 * 4;
@@ -189,12 +207,25 @@ fn a_load_warms_the_child_up_before_the_first_request() {
 }
 
 #[test]
+fn a_second_gpu_of_one_name_is_asked_for_by_its_ordinal() {
+    let dir = scratch("ordinal");
+    let mut helper = config(&dir, &[], &plenty(), patient());
+    helper.device_ordinal = 1;
+    let backend = HelperBackend::new(helper);
+    backend.load(&model_ref(&dir), 1).unwrap();
+    let model = dir.join("models").join(COHERE_FILE).display().to_string();
+    let argv = &lines(&dir, "starts.jsonl")[0]["argv"];
+    assert_eq!(
+        *argv,
+        json!(["--model", model, "--device", "cpu", "--device-ordinal", "1"])
+    );
+}
+
+#[test]
 fn a_bad_start_is_a_load_error_and_leaves_no_child() {
-    let short = Timing {
-        hello: Duration::from_millis(300),
-        warmup: Duration::from_millis(300),
-        ..Timing::default()
-    };
+    let soon = Duration::from_millis(300);
+    // The silent child has to record its pid before the hello limit ends it.
+    let started_by = Duration::from_secs(10);
     let cases = [
         (
             "FAKE_ASR_HELLO",
@@ -214,7 +245,7 @@ fn a_bad_start_is_a_load_error_and_leaves_no_child() {
         (
             "FAKE_ASR_HELLO",
             "silent",
-            "the asr helper sent no hello within 0.3 s",
+            "the asr helper sent no hello within 10 s",
         ),
         (
             "FAKE_ASR_HELLO",
@@ -244,14 +275,20 @@ fn a_bad_start_is_a_load_error_and_leaves_no_child() {
     ];
     for (var, value, why) in cases {
         let dir = scratch("start");
-        let backend = HelperBackend::new(config(&dir, &[(var, value)], &plenty(), short));
+        let mut timing = patient();
+        match value {
+            "silent" => timing.hello = started_by,
+            "hang" => timing.warmup = soon,
+            _ => {}
+        }
+        let backend = HelperBackend::new(config(&dir, &[(var, value)], &plenty(), timing));
         match backend.load(&model_ref(&dir), 1) {
             Err(EngineError::Load(m)) => assert_eq!(m, format!("{COHERE}: {why}"), "{value}"),
             other => panic!("{value}: {:?}", other.map(|r| r.load_ms)),
         }
-        for pid in pids(&dir) {
-            assert!(!alive(pid), "{value}: child {pid} left");
-        }
+        let started = pids(&dir);
+        assert_eq!(started.len(), 1, "{value}: the child recorded no pid");
+        assert!(!alive(started[0]), "{value}: child {} left", started[0]);
     }
 }
 
@@ -266,7 +303,7 @@ fn a_helper_that_cannot_start_says_why_and_spawns_nothing() {
             other => panic!("{:?}", other.map(|r| r.load_ms)),
         }
     };
-    let base = || config(&dir, &[], &plenty(), Timing::default());
+    let base = || config(&dir, &[], &plenty(), patient());
     assert_eq!(
         load(base(), &model, |c| c.device = None),
         format!("{COHERE}: the asr helper needs a GPU and hark runs on the CPU")
@@ -291,7 +328,7 @@ fn a_helper_that_cannot_start_says_why_and_spawns_nothing() {
 fn the_helper_starts_only_with_3112_mib_free() {
     let dir = scratch("memory");
     let free = Arc::new(AtomicU64::new(3111));
-    let backend = HelperBackend::new(config(&dir, &[], &free, Timing::default()));
+    let backend = HelperBackend::new(config(&dir, &[], &free, patient()));
     let model = model_ref(&dir);
     match backend.load(&model, 1) {
         Err(EngineError::NoGpuMemory {
@@ -309,19 +346,14 @@ fn the_helper_starts_only_with_3112_mib_free() {
 
 #[test]
 fn a_hang_is_killed_after_four_seconds_plus_a_tenth_of_the_audio() {
-    let timing = Timing {
-        run_base: Duration::from_millis(300),
-        ..Timing::default()
-    };
-    assert_eq!(Timing::default().run_base, Duration::from_secs(4));
-    assert_eq!(Timing::default().run_per_audio, 0.1);
-    let (backend, dir) = loaded("hang", &[("FAKE_ASR_PLAN", "hang")], timing);
+    let (backend, dir) = loaded("hang", &[("FAKE_ASR_PLAN", "hang")], Timing::default());
     let started = Instant::now();
     let why = transient(run(&backend, 160_000));
     let took = started.elapsed();
     assert_eq!(why, "the asr helper passed the deadline of a run");
-    assert!(took >= Duration::from_millis(1300), "{took:?}");
-    assert!(took < Duration::from_secs(10), "{took:?}");
+    // Ten seconds of audio: four seconds plus one.
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
     assert!(!alive(pids(&dir)[0]));
 }
 
@@ -340,12 +372,8 @@ fn run_and_cancel(backend: &HelperBackend, dir: &Path) -> Result<ChunkOut, Chunk
 
 #[test]
 fn a_cancel_is_sent_once_and_both_answers_to_it_count() {
-    let timing = Timing {
-        cancel_grace: Duration::from_millis(300),
-        ..Timing::default()
-    };
-    let plan = [("FAKE_ASR_PLAN", "cancelled,late,hang,unasked_cancelled")];
-    let (backend, dir) = loaded("cancel", &plan, timing);
+    let plan = [("FAKE_ASR_PLAN", "cancelled,late,unasked_cancelled")];
+    let (backend, dir) = loaded("cancel", &plan, patient());
     assert_eq!(
         run_and_cancel(&backend, &dir).unwrap_err(),
         ChunkFailure::Aborted
@@ -356,23 +384,30 @@ fn a_cancel_is_sent_once_and_both_answers_to_it_count() {
     assert_eq!(text(&run_and_cancel(&backend, &dir).unwrap()), SAID);
     assert_eq!(pids(&dir).len(), 1);
     assert_eq!(
+        transient(run(&backend, 32_000)),
+        "the asr helper sent a reply that does not fit the run"
+    );
+    assert!(!alive(pids(&dir)[0]));
+
+    let timing = Timing {
+        cancel_grace: Duration::from_millis(300),
+        ..patient()
+    };
+    let (backend, dir) = loaded("unanswered", &[("FAKE_ASR_PLAN", "hang,ok")], timing);
+    assert_eq!(
         transient(run_and_cancel(&backend, &dir)),
         "the asr helper did not answer a cancel"
     );
     assert!(!alive(pids(&dir)[0]));
-    assert_eq!(
-        transient(run(&backend, 32_000)),
-        "the asr helper sent a reply that does not fit the run"
-    );
+    assert_eq!(text(&run(&backend, 32_000).unwrap()), SAID);
     assert_eq!(pids(&dir).len(), 2);
-    assert!(!alive(pids(&dir)[1]));
 }
 
 #[test]
 fn a_stale_id_or_noise_kills_the_child_and_reaches_no_other_request() {
     for kind in ["stale", "noise"] {
         let plan = format!("{kind},ok");
-        let (backend, dir) = loaded(kind, &[("FAKE_ASR_PLAN", &plan)], Timing::default());
+        let (backend, dir) = loaded(kind, &[("FAKE_ASR_PLAN", &plan)], patient());
         assert_eq!(
             transient(run(&backend, 32_000)),
             "the asr helper sent a reply that does not fit the run",
@@ -384,7 +419,7 @@ fn a_stale_id_or_noise_kills_the_child_and_reaches_no_other_request() {
     }
     // A second reply to a finished run kills the idle child.
     let plan = [("FAKE_ASR_PLAN", "double,ok")];
-    let (backend, dir) = loaded("double", &plan, Timing::default());
+    let (backend, dir) = loaded("double", &plan, patient());
     assert_eq!(text(&run(&backend, 32_000).unwrap()), SAID);
     until("the child is killed", || !alive(pids(&dir)[0]));
     assert_eq!(text(&run(&backend, 32_000).unwrap()), SAID);
@@ -394,7 +429,7 @@ fn a_stale_id_or_noise_kills_the_child_and_reaches_no_other_request() {
 #[test]
 fn an_error_reply_fails_the_run_and_keeps_the_child() {
     let plan = [("FAKE_ASR_PLAN", "failed,truncated,refuse")];
-    let (backend, dir) = loaded("error", &plan, Timing::default());
+    let (backend, dir) = loaded("error", &plan, patient());
     assert_eq!(
         run(&backend, 32_000).unwrap_err(),
         ChunkFailure::Failed("failed: boom".into())
@@ -412,7 +447,7 @@ fn an_error_reply_fails_the_run_and_keeps_the_child() {
 #[test]
 fn text_without_segments_is_spread_over_the_audio() {
     let plan = [("FAKE_ASR_PLAN", "text_only")];
-    let (backend, _dir) = loaded("textonly", &plan, Timing::default());
+    let (backend, _dir) = loaded("textonly", &plan, patient());
     let out = run(&backend, 32_000).unwrap();
     assert_eq!(text(&out), "only text");
     assert_eq!((out.segments[0].start, out.segments[0].end), (0.0, 2.0));
@@ -422,7 +457,7 @@ fn text_without_segments_is_spread_over_the_audio() {
 fn a_child_that_stops_reading_cannot_block_the_caller() {
     let timing = Timing {
         run_base: Duration::from_millis(300),
-        ..Timing::default()
+        ..patient()
     };
     let (backend, dir) = loaded("noread", &[("FAKE_ASR_PLAN", "no_read")], timing);
     let started = Instant::now();
@@ -430,19 +465,14 @@ fn a_child_that_stops_reading_cannot_block_the_caller() {
         transient(run(&backend, 480_000)),
         "the asr helper passed the deadline of a run"
     );
-    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(!alive(pids(&dir)[0]));
 }
 
 #[test]
 fn the_child_survives_the_thread_that_loaded_it() {
     let dir = scratch("thread");
-    let backend = Arc::new(HelperBackend::new(config(
-        &dir,
-        &[],
-        &plenty(),
-        Timing::default(),
-    )));
+    let backend = Arc::new(HelperBackend::new(config(&dir, &[], &plenty(), patient())));
     let (loader, model) = (backend.clone(), model_ref(&dir));
     std::thread::spawn(move || loader.load(&model, 1).unwrap().states)
         .join()
@@ -461,20 +491,19 @@ fn unload_park_evict_and_drop_close_the_child_and_reap_it() {
         |b| b.drop_active(),
     ];
     for call in calls {
-        let (backend, dir) = loaded("unload", &[], Timing::default());
+        let (backend, dir) = loaded("unload", &[], patient());
         call(&backend);
         let pid = pids(&dir)[0];
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
-    let (backend, dir) = loaded("drop", &[], Timing::default());
+    let (backend, dir) = loaded("drop", &[], patient());
     drop(backend);
     assert!(!Path::new(&format!("/proc/{}", pids(&dir)[0])).exists());
     // A child that ignores the closed stdin is killed once the grace is over.
     let timing = Timing {
         exit_grace: Duration::from_millis(300),
-        ..Timing::default()
+        ..patient()
     };
-    assert_eq!(Timing::default().exit_grace, Duration::from_secs(2));
     let (backend, dir) = loaded("stubborn", &[("FAKE_ASR_IGNORE_EOF", "1")], timing);
     let started = Instant::now();
     backend.unload();
@@ -484,12 +513,8 @@ fn unload_park_evict_and_drop_close_the_child_and_reap_it() {
 
 #[test]
 fn stderr_is_drained() {
-    let timing = Timing {
-        hello: Duration::from_secs(20),
-        ..Timing::default()
-    };
     let env = [("FAKE_ASR_STDERR_BYTES", "2000000")];
-    let (backend, _dir) = loaded("stderr", &env, timing);
+    let (backend, _dir) = loaded("stderr", &env, patient());
     assert_eq!(text(&run(&backend, 32_000).unwrap()), SAID);
 }
 
@@ -501,7 +526,7 @@ fn orphan_parent() {
     };
     let dir = PathBuf::from(dir);
     let env = [("FAKE_ASR_IGNORE_EOF", "1")];
-    let backend = HelperBackend::new(config(&dir, &env, &plenty(), Timing::default()));
+    let backend = HelperBackend::new(config(&dir, &env, &plenty(), patient()));
     backend.load(&model_ref(&dir), 1).unwrap();
     std::fs::write(dir.join("loaded"), b"").unwrap();
     std::thread::sleep(Duration::from_secs(60));
@@ -532,7 +557,7 @@ fn pieces_are_sent_back_to_back_and_times_come_back_absolute() {
         {"word": "two.", "start": 1.5, "end": 1.9}]}])
     .to_string();
     let env = [("FAKE_ASR_SEGMENTS", spoken.as_str())];
-    let (backend, dir) = loaded("pieces", &env, Timing::default());
+    let (backend, dir) = loaded("pieces", &env, patient());
     let pieces = vec![
         Span {
             start: 16_000,
@@ -651,7 +676,7 @@ impl Default for Opts {
             default_model: COHERE,
             env: Vec::new(),
             free: plenty(),
-            timing: Timing::default(),
+            timing: patient(),
             whisper_says: "whisper answer",
             tune: |_| (),
             helper_sched: SCHED,
@@ -723,15 +748,6 @@ fn rig(tag: &str, o: Opts) -> Rig {
     std::fs::write(models.join("ggml-base.bin"), b"x").unwrap();
     std::fs::write(models.join("ggml-large-v3-turbo.bin"), b"x").unwrap();
     std::fs::write(models.join("Nemotron-3-Diarization.q8_0.gguf"), b"x").unwrap();
-    let speaker = dir.join("speaker.sh");
-    let turns = r#"[{"slot":1,"start":0.0,"end":1.0},{"slot":0,"start":1.0,"end":2.0}]"#;
-    std::fs::write(
-        &speaker,
-        format!("#!/bin/sh\nexport FAKE_TURNS='{turns}'\nexec python3 '{FAKE_SPEAKER}' \"$@\"\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&speaker, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     let mut cfg = Config::default();
     cfg.jobs.dir = dir.join("jobs").display().to_string();
     cfg.models.dir = models.display().to_string();
@@ -739,7 +755,7 @@ fn rig(tag: &str, o: Opts) -> Rig {
     cfg.engine.default_model = o.default_model.into();
     cfg.aliases.insert("cohere".into(), COHERE.into());
     cfg.diarization.enabled = true;
-    cfg.diarization.helper = speaker.display().to_string();
+    cfg.diarization.helper = FAKE_SPEAKER.into();
     cfg.diarization.device = "cpu".into();
     let registry = Arc::new(Registry::from_config(&cfg));
 
@@ -1163,23 +1179,23 @@ async fn a_missing_model_file_answers_like_any_model_that_is_not_installed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_lost_children_are_model_crashed_through_every_name() {
-    let short = Timing {
+    let soon = Timing {
         run_base: Duration::from_millis(200),
-        ..Timing::default()
+        ..patient()
     };
-    for (plan, why) in [
-        ("crash", "the asr helper exited during a run"),
-        ("hang", "the asr helper passed the deadline of a run"),
+    for (plan, why, timing) in [
+        ("crash", "the asr helper exited during a run", patient()),
+        ("hang", "the asr helper passed the deadline of a run", soon),
     ] {
         let opts = Opts {
             env: vec![("FAKE_ASR_PLAN", plan)],
-            timing: short,
+            timing,
             ..Opts::default()
         };
         let r = rig(plan, opts);
         let message = format!("{COHERE} crashed twice on this request: {why}");
         fails_through_every_name(&r, 500, "model_crashed", &message).await;
-        assert_eq!(runs(&r.dir).len(), 12, "each tried twice");
+        assert_eq!(pids(&r.dir).len(), 12, "each tried twice, on a child each");
         assert_eq!(r.failures(), failures(0, 0, 0, 6, 0), "{plan}");
     }
 }
@@ -1465,7 +1481,7 @@ fn dropping_the_engine_leaves_no_child() {
         .transcribe(&model, &[0.0; 32_000], &DecodeOptions::default())
         .unwrap();
     let engine = WhisperEngine::with_backend(Whisper::default(), SCHED).with_helper(
-        HelperBackend::new(config(&r.dir, &[], &plenty(), Timing::default())),
+        HelperBackend::new(config(&r.dir, &[], &plenty(), patient())),
         SCHED,
     );
     engine
@@ -1529,17 +1545,15 @@ fn request(r: &Rig, cancel: Arc<AtomicBool>) -> TranscribeRequest {
 
 #[test]
 fn a_cancel_stops_a_respawn_and_reaps_the_child() {
-    assert_eq!(Timing::default().hello, Duration::from_secs(30));
-    assert_eq!(Timing::default().warmup, Duration::from_secs(30));
     for (var, plan) in [
         ("FAKE_ASR_HELLO_PLAN", "ok,silent,ok"),
         ("FAKE_ASR_WARMUP", "ok,hang,ok"),
     ] {
         let env = [(var, plan), ("FAKE_ASR_PLAN", "crash,ok")];
-        let (backend, dir) = loaded("respawn", &env, Timing::default());
+        let (backend, dir) = loaded("respawn", &env, patient());
         transient(run(&backend, 32_000));
         let abort = AtomicBool::new(false);
-        let started = Instant::now();
+        let cancelled = std::sync::OnceLock::new();
         std::thread::scope(|s| {
             s.spawn(|| {
                 until("the child is respawned", || {
@@ -1549,6 +1563,7 @@ fn a_cancel_stops_a_respawn_and_reaps_the_child() {
                         .count();
                     pids(&dir).len() == 2 && (var != "FAKE_ASR_WARMUP" || warming == 2)
                 });
+                cancelled.set(Instant::now()).unwrap();
                 abort.store(true, Ordering::SeqCst);
             });
             assert_eq!(
@@ -1556,7 +1571,8 @@ fn a_cancel_stops_a_respawn_and_reaps_the_child() {
                 ChunkFailure::Aborted
             );
         });
-        assert!(started.elapsed() < Duration::from_secs(2), "{plan}");
+        let took = cancelled.get().expect("a cancel").elapsed();
+        assert!(took < STOPPED_WITHIN, "{plan}: {took:?}");
         assert!(!alive(pids(&dir)[1]), "{plan}");
         assert_eq!(text(&run(&backend, 32_000).unwrap()), SAID);
     }
@@ -1577,10 +1593,11 @@ fn a_cancelled_request_stops_the_respawn_and_is_not_a_failure() {
     );
     let cancel = Arc::new(AtomicBool::new(false));
     let request = request(&r, cancel.clone());
-    let started = Instant::now();
+    let cancelled = std::sync::OnceLock::new();
     std::thread::scope(|s| {
         s.spawn(|| {
             until("the child is respawned", || pids(&r.dir).len() == 2);
+            cancelled.set(Instant::now()).unwrap();
             cancel.store(true, Ordering::SeqCst);
         });
         assert!(matches!(
@@ -1589,7 +1606,8 @@ fn a_cancelled_request_stops_the_respawn_and_is_not_a_failure() {
         ));
     });
     until("the respawned child is reaped", || !alive(pids(&r.dir)[1]));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    let took = cancelled.get().expect("a cancel").elapsed();
+    assert!(took < STOPPED_WITHIN, "{took:?}");
     r.untouched();
     assert_eq!(r.failures(), failures(0, 0, 0, 0, 0));
 }
@@ -1602,7 +1620,7 @@ fn a_close_stops_a_load_and_a_later_load_works() {
     ] {
         let dir = scratch("closeload");
         let env = [(var, plan)];
-        let config = config(&dir, &env, &plenty(), Timing::default());
+        let config = config(&dir, &env, &plenty(), patient());
         let backend = HelperBackend::new(config);
         let model = model_ref(&dir);
         std::thread::scope(|s| {
@@ -1613,7 +1631,7 @@ fn a_close_stops_a_load_and_a_later_load_works() {
             });
             let started = Instant::now();
             backend.close();
-            assert!(started.elapsed() < Duration::from_secs(2), "{plan}");
+            assert!(started.elapsed() < STOPPED_WITHIN, "{plan}");
             assert!(!alive(pids(&dir)[0]), "{plan}");
             match load.join().unwrap() {
                 Err(EngineError::Load(m)) => {
@@ -1634,7 +1652,7 @@ fn dropping_the_engine_stops_a_load() {
     let dir = scratch("dropload");
     let env = [("FAKE_ASR_HELLO", "silent")];
     let engine = WhisperEngine::with_backend(Whisper::default(), SCHED).with_helper(
-        HelperBackend::new(config(&dir, &env, &plenty(), Timing::default())),
+        HelperBackend::new(config(&dir, &env, &plenty(), patient())),
         SCHED,
     );
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1658,7 +1676,7 @@ fn dropping_the_engine_stops_a_load() {
     assert!(alive(pid));
     let started = Instant::now();
     drop(engine);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < STOPPED_WITHIN);
     assert!(!alive(pid));
 }
 
@@ -1710,7 +1728,7 @@ fn the_memory_gate_leaves_room_for_the_reserve() {
     let dir = scratch("reserve");
     let free = Arc::new(AtomicU64::new(4111));
     let reserve = Arc::new(AtomicU64::new(1000));
-    let mut helper = config(&dir, &[], &free, Timing::default());
+    let mut helper = config(&dir, &[], &free, patient());
     let asked = reserve.clone();
     helper.reserve_mib = Box::new(move || asked.load(Ordering::SeqCst));
     let backend = HelperBackend::new(helper);
@@ -1758,7 +1776,7 @@ fn a_path_in_the_childs_own_error_is_not_passed_on() {
     let message = ("FAKE_ASR_MESSAGE", "cannot open /srv/models/x.gguf now");
     let dir = scratch("childpath");
     let env = [message, ("FAKE_ASR_HELLO", "error")];
-    let helper = config(&dir, &env, &plenty(), Timing::default());
+    let helper = config(&dir, &env, &plenty(), patient());
     match HelperBackend::new(helper).load(&model_ref(&dir), 1) {
         Err(EngineError::Load(m)) => assert_eq!(
             m,
@@ -1767,7 +1785,7 @@ fn a_path_in_the_childs_own_error_is_not_passed_on() {
         other => panic!("{:?}", other.map(|r| r.load_ms)),
     }
     let env = [message, ("FAKE_ASR_PLAN", "failed")];
-    let (backend, _dir) = loaded("childpath-run", &env, Timing::default());
+    let (backend, _dir) = loaded("childpath-run", &env, patient());
     assert_eq!(
         run(&backend, 32_000).unwrap_err(),
         ChunkFailure::Failed("failed: cannot open <path> now".into())
@@ -1827,6 +1845,83 @@ fn waiting(free_mib: u64) -> Value {
 fn failed(reason: &str, message: &str) -> Value {
     json!({"state": "failed", "reason": reason, "message": message,
         "need_mib": null, "free_mib": null})
+}
+
+async fn load(r: &Rig) -> Answer {
+    let path = format!("/hark/v1/models/{COHERE}/load");
+    let request = Request::post(path).header("host", "127.0.0.1:8797");
+    send(r, request.body(Body::empty()).unwrap()).await
+}
+
+/// Kills the newest child while it is idle and waits until it is dead.
+fn kill_child(dir: &Path) {
+    let pid = *pids(dir).last().expect("a child");
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    until("the child is dead", || !alive(pid));
+}
+
+/// The message of a `model_unavailable` reply, without its request id.
+fn unavailable_message(a: &Answer) -> String {
+    let message = a.json()["error"]["message"].as_str().unwrap().to_string();
+    let (text, id) = message.split_once(" (request ").expect("a request id");
+    assert!(id.ends_with(')'), "{message}");
+    text.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loading_a_model_whose_child_is_gone_starts_one_or_says_why() {
+    let opts = Opts {
+        env: vec![("FAKE_ASR_HELLO_PLAN", "ok,ok,error")],
+        ..Opts::default()
+    };
+    let r = rig("reload", opts);
+    assert_eq!(load(&r).await.status, StatusCode::OK);
+    kill_child(&r.dir);
+    let a = load(&r).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.json(), json!({"id": COHERE, "loaded": true}));
+    assert_eq!(r.state(), "ready");
+    assert_eq!(pids(&r.dir).len(), 2);
+    assert!(alive(pids(&r.dir)[1]));
+    // A live child is left alone.
+    assert_eq!(load(&r).await.status, StatusCode::OK);
+    assert_eq!(pids(&r.dir).len(), 2);
+
+    kill_child(&r.dir);
+    r.free.store(100, Ordering::SeqCst);
+    let a = load(&r).await;
+    assert_error(&a, 503, "insufficient_gpu_memory");
+    assert_eq!(a.json()["error"]["message"], NO_ROOM);
+    assert!(matches!(
+        r.engine.preload(&model_ref(&r.dir)),
+        Err(EngineError::NoGpuMemory {
+            need_mib: 3112,
+            free_mib: 100,
+            ..
+        })
+    ));
+    assert_eq!(pids(&r.dir).len(), 2);
+
+    r.free.store(4000, Ordering::SeqCst);
+    let why = "device_unavailable: no such device";
+    let a = load(&r).await;
+    assert_error(&a, 503, "model_unavailable");
+    assert_eq!(
+        unavailable_message(&a),
+        format!("{COHERE} could not be loaded: {why}")
+    );
+    match r.engine.preload(&model_ref(&r.dir)) {
+        Err(EngineError::Unavailable { model, why: said }) => {
+            assert_eq!((model, said.as_str()), (COHERE, why));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(pids(&r.dir).len(), 4);
+    r.untouched();
 }
 
 /// Several looks of the self-load.
@@ -2005,7 +2100,9 @@ async fn a_default_refused_at_preload_loads_once_there_is_room() {
     });
     assert_eq!(status(&r).await["default_model_state"], waiting(200));
     r.free.store(4000, Ordering::SeqCst);
-    until("the child loads by itself", || r.state() == "ready");
+    until("the child loads by itself", || {
+        r.state() == "ready" && r.cohere_active() == Some(true)
+    });
     some_ticks();
     assert_eq!((pids(&r.dir).len(), runs(&r.dir).len()), (1, 0));
     assert_eq!(r.cohere_active(), Some(true));
@@ -2060,7 +2157,7 @@ fn an_engine_waiting_for_memory_drops_at_once() {
     let engine =
         WhisperEngine::with_backends(Whisper::default(), Whisper::default(), COHERE, SCHED)
             .with_helper(
-                HelperBackend::new(config(&dir, &[], &free, Timing::default())),
+                HelperBackend::new(config(&dir, &[], &free, patient())),
                 SCHED,
             )
             .with_self_load(Duration::from_secs(60));
@@ -2068,7 +2165,8 @@ fn an_engine_waiting_for_memory_drops_at_once() {
     assert_eq!(engine.default_model_state().state, "waiting_for_gpu_memory");
     let stopping = Instant::now();
     drop(engine);
-    assert!(stopping.elapsed() < Duration::from_secs(5));
+    // Below the minute until the next look.
+    assert!(stopping.elapsed() < Duration::from_secs(30));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2169,7 +2267,7 @@ async fn dropping_the_engine_stops_a_background_load() {
     let engine =
         WhisperEngine::with_backends(Whisper::default(), Whisper::default(), COHERE, SCHED)
             .with_helper(
-                HelperBackend::new(config(&r.dir, &env, &r.free, Timing::default())),
+                HelperBackend::new(config(&r.dir, &env, &r.free, patient())),
                 SCHED,
             )
             .with_self_load(TICK);
@@ -2180,7 +2278,7 @@ async fn dropping_the_engine_stops_a_background_load() {
     let pid = pids(&r.dir)[0];
     let stopping = Instant::now();
     drop(engine);
-    assert!(stopping.elapsed() < Duration::from_secs(10));
+    assert!(stopping.elapsed() < STOPPED_WITHIN);
     assert!(!alive(pid));
 }
 

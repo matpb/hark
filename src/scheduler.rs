@@ -501,7 +501,7 @@ impl Core {
     pub fn set_gpu_retry(&mut self, every: Option<Duration>) {
         self.gpu_retry = every;
         if self.degraded {
-            self.retry_at = every.map(|d| Instant::now() + d);
+            self.retry_at = self.retry_deadline();
         }
     }
 
@@ -529,7 +529,12 @@ impl Core {
 
     fn mark_degraded(&mut self) {
         self.degraded = true;
-        self.retry_at = self.gpu_retry.map(|d| Instant::now() + d);
+        self.retry_at = self.retry_deadline();
+    }
+
+    /// When the GPU is tried again; a time `Instant` cannot hold is never.
+    fn retry_deadline(&self) -> Option<Instant> {
+        self.gpu_retry.and_then(|d| Instant::now().checked_add(d))
     }
 
     /// `max_loaded` models stay resident at once; a model unused for `idle` is freed.
@@ -727,7 +732,9 @@ impl Core {
             active
                 .into_iter()
                 .chain(self.parked.iter().map(|p| p.last_used))
-                .map(|t| (t + limit).saturating_duration_since(now))
+                // A time `Instant` cannot hold is never reached.
+                .filter_map(|t| t.checked_add(limit))
+                .map(|at| at.saturating_duration_since(now))
                 .min()
         });
         let retry = match (&self.model, self.retry_at) {
@@ -851,7 +858,7 @@ impl Core {
 
     /// Reloads the active model after a full purge so the GPU device is recreated: when idle past
     /// `recycle_after` chunks, or once running chunks drained past twice that.
-    fn start_recycle(&mut self, actions: &mut Vec<Action>) {
+    fn start_recycle(&mut self, now: Instant, actions: &mut Vec<Action>) {
         self.draining = false;
         let n = self.recycle_after;
         if !self.recycle_due() || self.recycle_held {
@@ -860,7 +867,7 @@ impl Core {
         let ModelState::Ready(ready) = &self.model else {
             return;
         };
-        let quiet = ready.last_used.elapsed() >= self.recycle_quiet;
+        let quiet = now.saturating_duration_since(ready.last_used) >= self.recycle_quiet;
         if self.reload_pending || self.pending_unload || !self.unload_reqs.is_empty() {
             return;
         }
@@ -933,9 +940,9 @@ impl Core {
         });
     }
 
-    fn touch_active(&mut self) {
+    fn touch_active(&mut self, now: Instant) {
         if let ModelState::Ready(r) = &mut self.model {
-            r.last_used = Instant::now();
+            r.last_used = now;
         }
     }
 
@@ -972,18 +979,22 @@ impl Core {
     }
 
     pub fn dispatch(&mut self) -> Vec<Action> {
+        self.dispatch_at(Instant::now())
+    }
+
+    /// `dispatch` as of `now`, so that tests can make up the time.
+    fn dispatch_at(&mut self, now: Instant) -> Vec<Action> {
         #[cfg(test)]
         if self.panic_next_dispatch.swap(false, Ordering::SeqCst) {
             panic!("injected dispatch panic");
         }
-        let now = Instant::now();
         self.sweep(now);
         let mut actions = Vec::new();
         self.expire_idle(now, &mut actions);
         self.process_unload_requests(&mut actions);
         self.start_fault_reload(&mut actions);
         self.start_gpu_retry(now, &mut actions);
-        self.start_recycle(&mut actions);
+        self.start_recycle(now, &mut actions);
         if self.pending_unload {
             self.pending_unload = false;
             actions.push(Action::Unload {
@@ -1003,7 +1014,7 @@ impl Core {
                 matches!(&self.model, ModelState::Ready(m) if m.model.id == head.model.id);
             if matches_loaded {
                 if matches!(head.work, Work::Preload) {
-                    self.touch_active();
+                    self.touch_active(now);
                     let item = self.queues[lane].pop_front().expect("head exists");
                     let _ = item.reply.send(Ok(ChunkDone {
                         out: ChunkOut::default(),
@@ -1019,7 +1030,7 @@ impl Core {
                     break;
                 };
                 let item = self.queues[lane].pop_front().expect("head exists");
-                self.touch_active();
+                self.touch_active(now);
                 let Work::Chunk(task) = &item.work else {
                     unreachable!("preload handled above");
                 };
@@ -1176,6 +1187,17 @@ impl Core {
         result: Result<ChunkOut, ChunkFailure>,
         run_secs: f64,
     ) {
+        self.on_finished_at(state, result, run_secs, Instant::now());
+    }
+
+    /// `on_finished` as of `now`.
+    fn on_finished_at(
+        &mut self,
+        state: usize,
+        result: Result<ChunkOut, ChunkFailure>,
+        run_secs: f64,
+        now: Instant,
+    ) {
         let Some(slot) = self.slots.get_mut(state) else {
             return;
         };
@@ -1188,7 +1210,7 @@ impl Core {
         if !self.degraded {
             self.chunks_since_recycle += 1;
         }
-        self.touch_active();
+        self.touch_active(now);
         match result {
             Ok(out) => {
                 let _ = item.reply.send(Ok(ChunkDone {
@@ -1199,7 +1221,7 @@ impl Core {
                 if item.lane == Lane::Interactive && !item.last && !cancelled {
                     self.slots[state] = Slot::Reserved(Reserved {
                         request_id: item.request_id,
-                        until: Instant::now() + self.reserve_for,
+                        until: now + self.reserve_for,
                         cancel: item.cancel,
                     });
                 }
@@ -1350,7 +1372,7 @@ impl Core {
                     self.retry_at = None;
                     tracing::info!(model = model.id, "back on the GPU; no longer degraded");
                 } else if self.degraded {
-                    self.retry_at = self.gpu_retry.map(|d| Instant::now() + d);
+                    self.retry_at = self.retry_deadline();
                 }
                 self.model = ModelState::Ready(Ready {
                     model,
@@ -1611,6 +1633,16 @@ impl<B: Backend> Scheduler<B> {
             .any(|d| d == id)
     }
 
+    /// The core to queue on unless `id` is being deleted, checked under its lock.
+    /// Lock order: core, then `deleting`; `set_deleting` never holds both.
+    fn core_for(&self, id: &str) -> Result<MutexGuard<'_, Core>, EngineError> {
+        let core = self.shared.core();
+        if self.is_deleting(id) {
+            return Err(EngineError::ModelBusy(id.to_string()));
+        }
+        Ok(core)
+    }
+
     /// While `on`, new requests for `id` get `ModelBusy` and the ones already queued fail the same way.
     pub fn set_deleting(&self, id: &str, on: bool) {
         {
@@ -1635,12 +1667,8 @@ impl<B: Backend> Scheduler<B> {
         if !self.shared.alive.load(Ordering::SeqCst) {
             return Err(Self::unavailable());
         }
-        if self.is_deleting(req.model.id) {
-            return Err(EngineError::ModelBusy(req.model.id.to_string()));
-        }
         let (reply, rx) = mpsc::channel();
-        self.shared
-            .core()
+        self.core_for(req.model.id)?
             .submit(req, reply)
             .map_err(|b| EngineError::Busy {
                 retry_after_secs: b.retry_after_secs,
@@ -1674,11 +1702,8 @@ impl<B: Backend> Scheduler<B> {
         if !self.shared.alive.load(Ordering::SeqCst) {
             return Err(Self::unavailable());
         }
-        if self.is_deleting(model.id) {
-            return Err(EngineError::ModelBusy(model.id.to_string()));
-        }
         let (reply, rx) = mpsc::channel();
-        self.shared.core().submit_load(model, reason, reply);
+        self.core_for(model.id)?.submit_load(model, reason, reply);
         self.wake()?;
         rx.recv().map_err(|_| Self::unavailable())?.map(|_| ())
     }
@@ -1735,6 +1760,18 @@ impl<B: Backend> Scheduler<B> {
         report.recycle_failures += self.shared.recycle_leaks.load(Ordering::SeqCst);
         report.degraded |= !self.shared.alive.load(Ordering::SeqCst);
         report
+    }
+
+    /// `(max_loaded, idle, recycle_after, recycle_quiet)` as configured.
+    #[cfg(test)]
+    pub(crate) fn limits(&self) -> (usize, Option<Duration>, u64, Duration) {
+        let core = self.shared.core();
+        (
+            core.max_loaded,
+            core.idle,
+            core.recycle_after,
+            core.recycle_quiet,
+        )
     }
 
     #[cfg(test)]
@@ -2291,34 +2328,34 @@ mod tests {
         assert_eq!(rfc3339_utc(1_792_000_000), "2026-10-14T17:46:40Z");
     }
 
-    struct SleepBackend {
+    /// The first run ends only when it is aborted; later ones return at once.
+    #[derive(Default)]
+    struct Preemptible {
+        runs: std::sync::atomic::AtomicUsize,
         aborts_seen: std::sync::atomic::AtomicUsize,
     }
 
-    impl Backend for SleepBackend {
+    impl Backend for Preemptible {
         fn load(&self, _m: &ModelRef, states: usize) -> Result<LoadReport, EngineError> {
-            Ok(LoadReport {
-                load_ms: 1,
-                states,
-                vram_per_state_mib: None,
-                fell_back: None,
-            })
+            Ok(report(states))
         }
         fn unload(&self) {}
         fn run(
             &self,
             _state: usize,
-            task: &ChunkTask,
+            _task: &ChunkTask,
             abort: &AtomicBool,
         ) -> Result<ChunkOut, ChunkFailure> {
-            let ms = task.span.end as u64 / 16;
-            let end = Instant::now() + Duration::from_millis(ms);
-            while Instant::now() < end {
-                if abort.load(Ordering::SeqCst) {
-                    self.aborts_seen.fetch_add(1, Ordering::SeqCst);
-                    return Err(ChunkFailure::Aborted);
+            if self.runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Longer than any wait of the test, so that only an abort ends it in time.
+                let end = Instant::now() + 2 * WAIT;
+                while Instant::now() < end {
+                    if abort.load(Ordering::SeqCst) {
+                        self.aborts_seen.fetch_add(1, Ordering::SeqCst);
+                        return Err(ChunkFailure::Aborted);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                std::thread::sleep(Duration::from_millis(2));
             }
             Ok(ChunkOut::default())
         }
@@ -2327,48 +2364,20 @@ mod tests {
     #[test]
     fn threaded_scheduler_preempts_batch_and_finishes_everything() {
         let sched = Scheduler::new(
-            SleepBackend {
-                aborts_seen: Default::default(),
-            },
+            Preemptible::default(),
             SchedulerConfig {
                 states: 1,
                 max_interactive_waiting: 4,
             },
         );
-        let mk = |id: &str, lane, ms: usize, chunk, admit| ChunkRequest {
-            request_id: id.into(),
-            lane,
-            model: model("m"),
-            chunk,
-            task: ChunkTask {
-                audio: Arc::new(Vec::new()),
-                span: Span {
-                    start: 0,
-                    end: ms * 16,
-                },
-                pieces: Arc::new(Vec::new()),
-                opts: Arc::new(DecodeOptions::default()),
-                language: None,
-            },
-            admit,
-            last: true,
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
         sched.preload(model("m")).unwrap();
-        let batch = sched.submit(mk("b", Lane::Batch, 1500, 0, true)).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        let t = Instant::now();
-        let inter = sched
-            .run_chunk(mk("i", Lane::Interactive, 50, 0, true))
-            .unwrap();
-        assert!(
-            t.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            t.elapsed()
-        );
-        assert!(inter.queue_wait_secs < 0.5);
-        assert!(batch.recv_timeout(Duration::from_secs(10)).unwrap().is_ok());
+        let batch = sched.submit(chunk_ms("b", Lane::Batch, 1)).unwrap();
+        until(|| sched.backend().runs.load(Ordering::SeqCst) == 1, WAIT);
+        let inter = sched.submit(chunk_ms("i", Lane::Interactive, 1)).unwrap();
+        assert!(inter.recv_timeout(WAIT).unwrap().is_ok());
+        assert!(batch.recv_timeout(WAIT).unwrap().is_ok());
         assert_eq!(sched.backend().aborts_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(sched.backend().runs.load(Ordering::SeqCst), 3);
         let s = sched.status(DeviceStatus::default());
         assert_eq!(s.aborted_chunks, 1);
         assert_eq!(s.models[0].id, "m");
@@ -2430,6 +2439,7 @@ mod tests {
     #[test]
     fn batch_for_the_old_model_does_not_switch_back_while_interactive_is_between_chunks() {
         let mut core = ready_core(1, 16);
+        core.reserve_for = Duration::from_secs(3600);
         put(&mut core, "b1", Lane::Batch, 0);
         core.dispatch();
         put_model(&mut core, "i", Lane::Interactive, "n", false);
@@ -2476,6 +2486,7 @@ mod tests {
     #[test]
     fn a_three_chunk_interactive_request_keeps_its_state_and_aborts_batch_once() {
         let mut core = ready_core(1, 16);
+        core.reserve_for = Duration::from_secs(3600);
         put(&mut core, "b1", Lane::Batch, 0);
         put(&mut core, "b2", Lane::Batch, 0);
         core.dispatch();
@@ -2502,15 +2513,19 @@ mod tests {
     #[test]
     fn a_reserved_state_is_released_on_timeout_and_on_cancel() {
         let mut core = ready_core(1, 16);
-        core.reserve_for = Duration::from_millis(10);
         put(&mut core, "b1", Lane::Batch, 0);
         put_full(&mut core, "i", Lane::Interactive, 0, false);
         core.dispatch();
-        core.on_finished(0, Ok(ChunkOut::default()), 0.0);
-        assert!(core.dispatch().is_empty());
-        std::thread::sleep(Duration::from_millis(40));
+        let done = Instant::now();
+        core.on_finished_at(0, Ok(ChunkOut::default()), 0.0, done);
+        let expiry = done + core.reserve_for;
+        assert!(core.dispatch_at(done).is_empty());
+        assert!(
+            core.dispatch_at(expiry - Duration::from_millis(1))
+                .is_empty()
+        );
         assert_eq!(
-            started(&core.dispatch()),
+            started(&core.dispatch_at(expiry)),
             vec![0],
             "timeout frees the state"
         );
@@ -2523,10 +2538,15 @@ mod tests {
         let cancel = r.cancel.clone();
         core.submit(r, tx).unwrap();
         core.dispatch();
-        core.on_finished(0, Ok(ChunkOut::default()), 0.0);
-        assert!(core.dispatch().is_empty());
+        let done = Instant::now();
+        core.on_finished_at(0, Ok(ChunkOut::default()), 0.0, done);
+        assert!(core.dispatch_at(done).is_empty());
         cancel.store(true, Ordering::SeqCst);
-        assert_eq!(started(&core.dispatch()), vec![0], "cancel frees the state");
+        assert_eq!(
+            started(&core.dispatch_at(done)),
+            vec![0],
+            "cancel frees the state"
+        );
     }
 
     #[test]
@@ -2613,6 +2633,8 @@ mod tests {
         unloads: std::sync::atomic::AtomicUsize,
         runs: std::sync::atomic::AtomicUsize,
         panic_unload_once: AtomicBool,
+        /// Runs wait while this is set.
+        hold: AtomicBool,
         lose_first_runs: std::sync::atomic::AtomicUsize,
         in_run: std::sync::atomic::AtomicUsize,
         unload_during_run: std::sync::atomic::AtomicUsize,
@@ -2633,6 +2655,7 @@ mod tests {
                 unloads: Default::default(),
                 runs: Default::default(),
                 panic_unload_once: AtomicBool::new(false),
+                hold: AtomicBool::new(false),
                 lose_first_runs: Default::default(),
                 in_run: Default::default(),
                 unload_during_run: Default::default(),
@@ -2673,6 +2696,12 @@ mod tests {
                 self.lose_first_runs.store(lost - 1, Ordering::SeqCst);
                 return Err(ChunkFailure::StateLost("-7".into()));
             }
+            while self.hold.load(Ordering::SeqCst) {
+                if abort.load(Ordering::SeqCst) {
+                    return Err(ChunkFailure::Aborted);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             let end = Instant::now() + Duration::from_millis(task.span.end as u64 / 16);
             while Instant::now() < end {
                 if abort.load(Ordering::SeqCst) {
@@ -2703,7 +2732,8 @@ mod tests {
         r
     }
 
-    const WAIT: Duration = Duration::from_secs(3);
+    /// The bound of a wait for an event; generous, for a loaded machine.
+    const WAIT: Duration = Duration::from_secs(30);
 
     struct IdBackend {
         seen: Mutex<Vec<(usize, std::thread::ThreadId, String)>>,
@@ -2939,8 +2969,9 @@ mod tests {
     fn a_dispatcher_panic_fails_every_waiter_and_the_loop_keeps_running() {
         let sched = fake_sched(1);
         sched.preload(model("m")).unwrap();
-        let running = sched.submit(chunk_ms("run", Lane::Batch, 400)).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        sched.backend().hold.store(true, Ordering::SeqCst);
+        let running = sched.submit(chunk_ms("run", Lane::Batch, 10)).unwrap();
+        until(|| sched.backend().runs.load(Ordering::SeqCst) == 1, WAIT);
         let queued = sched.submit(chunk_ms("queued", Lane::Batch, 10)).unwrap();
         sched.inject_dispatch_panic();
         let _trigger = sched.submit(chunk_ms("trigger", Lane::Batch, 10)).unwrap();
@@ -2953,6 +2984,7 @@ mod tests {
         let s = sched.status(DeviceStatus::default());
         assert!(s.last_error.unwrap().message.contains("panic"));
         assert!(!s.degraded, "the dispatcher recovered");
+        sched.backend().hold.store(false, Ordering::SeqCst);
         let rx = sched
             .submit(chunk_ms("after", Lane::Interactive, 5))
             .unwrap();
@@ -2963,8 +2995,9 @@ mod tests {
     fn a_model_being_deleted_refuses_new_and_queued_requests_with_model_busy() {
         let sched = fake_sched(1);
         sched.preload(model("m")).unwrap();
-        let running = sched.submit(chunk_ms("run", Lane::Batch, 300)).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        sched.backend().hold.store(true, Ordering::SeqCst);
+        let running = sched.submit(chunk_ms("run", Lane::Batch, 10)).unwrap();
+        until(|| sched.backend().runs.load(Ordering::SeqCst) == 1, WAIT);
         let queued = sched.submit(chunk_ms("queued", Lane::Batch, 10)).unwrap();
         sched.set_deleting("m", true);
         assert!(matches!(
@@ -2975,6 +3008,7 @@ mod tests {
             queued.recv_timeout(WAIT).unwrap(),
             Err(EngineError::ModelBusy(_))
         ));
+        sched.backend().hold.store(false, Ordering::SeqCst);
         assert!(
             running.recv_timeout(WAIT).unwrap().is_ok(),
             "running work finishes"
@@ -2988,6 +3022,58 @@ mod tests {
             .submit(chunk_ms("after", Lane::Interactive, 5))
             .unwrap();
         assert!(rx.recv_timeout(WAIT).unwrap().is_ok());
+    }
+
+    /// Waits until the thread at `/proc/<task>` sleeps.
+    #[cfg(target_os = "linux")]
+    fn until_asleep(task: &std::path::Path) {
+        let stat = std::path::Path::new("/proc").join(task).join("stat");
+        let end = Instant::now() + WAIT;
+        while !std::fs::read_to_string(&stat)
+            .unwrap()
+            .rsplit(')')
+            .next()
+            .unwrap()
+            .trim_start()
+            .starts_with('S')
+        {
+            assert!(Instant::now() < end, "the thread never slept");
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_delete_that_begins_while_a_request_waits_for_the_core_refuses_it() {
+        type Call = fn(&Scheduler<Fake>) -> Result<(), EngineError>;
+        let calls: [Call; 2] = [
+            |s| s.submit(chunk_ms("new", Lane::Interactive, 5)).map(|_| ()),
+            |s| s.load_model(model("m")),
+        ];
+        for call in calls {
+            let sched = fake_sched(1);
+            let sched = &sched;
+            std::thread::scope(|s| {
+                // The request's thread can only sleep on the core lock.
+                let mut core = sched.shared.core();
+                let (task, waiting) = mpsc::channel();
+                let request = s.spawn(move || {
+                    let me = std::fs::read_link("/proc/thread-self").unwrap();
+                    task.send(me).unwrap();
+                    call(sched)
+                });
+                until_asleep(&waiting.recv_timeout(WAIT).unwrap());
+                // What `set_deleting` does, in its order.
+                sched.shared.deleting.lock().unwrap().push("m".into());
+                core.fail_queued_for("m");
+                drop(core);
+                let got = request.join().unwrap();
+                assert!(
+                    matches!(&got, Err(EngineError::ModelBusy(id)) if id == "m"),
+                    "{got:?}"
+                );
+            });
+        }
     }
 
     #[test]
@@ -3078,6 +3164,17 @@ mod tests {
         load
     }
 
+    fn last_used(core: &Core) -> Instant {
+        match &core.model {
+            ModelState::Ready(r) => r.last_used,
+            _ => panic!("no model is ready"),
+        }
+    }
+
+    fn unloads(actions: &[Action]) -> bool {
+        actions.iter().any(|a| matches!(a, Action::Unload { .. }))
+    }
+
     fn resident(core: &Core) -> Vec<(String, bool)> {
         core.status(DeviceStatus::default())
             .models
@@ -3155,18 +3252,13 @@ mod tests {
     #[test]
     fn idle_model_is_unloaded_and_the_next_request_reports_reload_after_idle() {
         let mut core = ready_core(1, 16);
-        core.set_residency(1, Some(Duration::from_millis(40)));
-        assert!(core.dispatch().is_empty(), "fresh model stays");
-        let wait = core
-            .next_deadline(Instant::now())
-            .expect("an idle deadline");
-        assert!(wait <= Duration::from_millis(40), "{wait:?}");
-        std::thread::sleep(Duration::from_millis(60));
-        let actions = core.dispatch();
-        assert!(
-            actions.iter().any(|a| matches!(a, Action::Unload { .. })),
-            "{actions:?}"
-        );
+        let limit = Duration::from_millis(40);
+        core.set_residency(1, Some(limit));
+        let used = last_used(&core);
+        assert!(core.dispatch_at(used).is_empty(), "fresh model stays");
+        assert_eq!(core.next_deadline(used), Some(limit));
+        let actions = core.dispatch_at(used + limit);
+        assert!(unloads(&actions), "{actions:?}");
         core.on_unloaded();
         assert!(core.status(DeviceStatus::default()).models.is_empty());
         let rx = put(&mut core, "x", Lane::Interactive, 0);
@@ -3184,20 +3276,20 @@ mod tests {
     #[test]
     fn a_busy_model_is_never_idle_unloaded() {
         let mut core = ready_core(1, 16);
-        core.set_residency(1, Some(Duration::from_millis(20)));
+        let limit = Duration::from_millis(20);
+        core.set_residency(1, Some(limit));
+        let used = last_used(&core);
         let _rx = put(&mut core, "a", Lane::Interactive, 0);
-        core.dispatch();
-        std::thread::sleep(Duration::from_millis(40));
-        let actions = core.dispatch();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Unload { .. })));
-        core.on_finished(0, Ok(ChunkOut::default()), 0.0);
+        assert_eq!(started(&core.dispatch_at(used)), vec![0]);
+        let done = used + 10 * limit;
+        assert!(!unloads(&core.dispatch_at(done)), "a chunk runs");
+        core.on_finished_at(0, Ok(ChunkOut::default()), 0.0, done);
+        let just_before = done + limit - Duration::from_millis(1);
         assert!(
-            !core
-                .dispatch()
-                .iter()
-                .any(|a| matches!(a, Action::Unload { .. })),
+            !unloads(&core.dispatch_at(just_before)),
             "finishing a chunk restarts the idle clock"
         );
+        assert!(unloads(&core.dispatch_at(done + limit)));
     }
 
     #[test]
@@ -3207,6 +3299,18 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert!(core.dispatch().is_empty());
         assert!(core.next_deadline(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn an_idle_limit_past_the_clock_is_never_reached() {
+        let mut core = ready_core(1, 16);
+        core.set_residency(2, Some(Duration::from_secs(u64::MAX)));
+        // Two models, so that a parked one has an expiry too.
+        serve_one(&mut core, "m");
+        serve_one(&mut core, "other");
+        assert_eq!(core.next_deadline(Instant::now()), None);
+        assert!(core.dispatch().is_empty());
+        assert_eq!(resident(&core).len(), 2);
     }
 
     #[test]
@@ -3471,6 +3575,26 @@ mod tests {
         assert!(core.next_deadline(Instant::now()).is_none());
     }
 
+    #[test]
+    fn a_gpu_retry_past_the_clock_never_comes() {
+        let mut core = ready_core(1, 16);
+        let never = Some(Duration::from_secs(u64::MAX));
+        core.set_gpu_retry(never);
+        let rx = put(&mut core, "a", Lane::Interactive, 0);
+        core.dispatch();
+        core.on_finished(0, Err(ChunkFailure::DeviceFault("-100".into())), 0.0);
+        core.dispatch();
+        core.on_loaded(model("m"), Ok(report(1)));
+        core.dispatch();
+        core.on_finished(0, Ok(ChunkOut::default()), 0.0);
+        assert!(rx.try_recv().unwrap().is_ok());
+        // Also when it is set on a core that is already degraded.
+        core.set_gpu_retry(never);
+        assert!(core.degraded);
+        assert_eq!(core.next_deadline(Instant::now()), None);
+        assert!(core.dispatch().is_empty());
+    }
+
     fn load_action_retry(actions: &[Action]) -> Option<bool> {
         actions.iter().find_map(|a| match a {
             Action::Load { gpu_retry, .. } => Some(*gpu_retry),
@@ -3561,14 +3685,15 @@ mod tests {
         core.set_recycle(2);
         core.set_recycle_quiet(Duration::from_millis(300));
         core.note_shared_device(false, 2);
-        assert!(core.dispatch().is_empty(), "used a moment ago");
-        let wait = core.next_deadline(Instant::now()).expect("a wake-up");
-        assert!(
-            wait > Duration::ZERO && wait <= Duration::from_millis(300),
-            "{wait:?}"
+        let used = last_used(&core);
+        let at = |ms| used + Duration::from_millis(ms);
+        assert!(core.dispatch_at(used).is_empty(), "used a moment ago");
+        assert_eq!(
+            core.next_deadline(at(100)),
+            Some(Duration::from_millis(200))
         );
-        std::thread::sleep(Duration::from_millis(320));
-        assert!(recycle_load(&core.dispatch()));
+        assert!(core.dispatch_at(at(299)).is_empty());
+        assert!(recycle_load(&core.dispatch_at(at(300))));
     }
 
     #[test]
@@ -3782,20 +3907,19 @@ mod tests {
     fn a_freed_device_is_recycled_without_another_request() {
         let sched = warmable(Warmable::default());
         sched.preload(model("m")).unwrap();
-        sched.configure_recycle(5);
+        // Held before anything can make a recycle due.
         sched.backend().held.store(true, Ordering::SeqCst);
+        sched.configure_recycle(5);
         sched.backend().foreign.store(10, Ordering::SeqCst);
         sched.nudge();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(sched.backend().count("load"), 1, "held");
-        let s = sched.status(DeviceStatus::default());
-        assert_eq!(s.models[0].chunks_since_recycle, Some(10));
-        sched.backend().held.store(false, Ordering::SeqCst);
+        let active = || sched.status(DeviceStatus::default()).models.pop();
         until(
-            || sched.backend().count("warm") == 2,
-            Duration::from_secs(8),
+            || active().is_some_and(|m| m.chunks_since_recycle == Some(10)),
+            WAIT,
         );
-        let s = sched.status(DeviceStatus::default());
-        assert_eq!(s.models[0].recycles, Some(1));
+        assert_eq!(sched.backend().count("load"), 1, "held");
+        sched.backend().held.store(false, Ordering::SeqCst);
+        until(|| active().is_some_and(|m| m.recycles == Some(1)), WAIT);
+        assert_eq!(sched.backend().count("warm"), 2);
     }
 }

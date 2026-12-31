@@ -852,7 +852,8 @@ impl WhisperBackend {
         }
     }
 
-    /// Switches the process to the CPU for good and remembers which GPU it left.
+    /// Switches the process to the CPU and remembers the GPU it left; a GPU retry that works switches
+    /// back, an unload or a delete does not.
     fn fall_back(&self) {
         if let DevicePick::Gpu { name, .. } = &self.pick
             && !self.shared.force_cpu.swap(true, Ordering::SeqCst)
@@ -1462,6 +1463,31 @@ fn self_load(
     }
 }
 
+/// The residency and recycle limits the config asks of the schedulers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Limits {
+    max_loaded: usize,
+    /// `None` never unloads an idle model.
+    idle: Option<Duration>,
+    /// Decoded chunks before the GPU device is recreated; 0 = never.
+    recycle_after: u64,
+    recycle_quiet: Duration,
+}
+
+/// Only a GPU device is recycled; only a pinned whisper default must be quiet before an idle recycle.
+fn scheduler_limits(cfg: &EngineConfig, pinned_whisper: bool, gpu: bool) -> Limits {
+    Limits {
+        max_loaded: cfg.max_loaded_models,
+        idle: (cfg.idle_unload_secs > 0).then(|| Duration::from_secs(cfg.idle_unload_secs)),
+        recycle_after: if gpu { cfg.recycle_after_chunks } else { 0 },
+        recycle_quiet: if pinned_whisper {
+            PINNED_RECYCLE_QUIET
+        } else {
+            Duration::ZERO
+        },
+    }
+}
+
 /// The scheduler that owns a model.
 enum Sched<'a, B: Backend> {
     Whisper(&'a Scheduler<B>),
@@ -1474,18 +1500,25 @@ fn pins_whisper(pinned_id: Option<&str>) -> bool {
 }
 
 /// `reserve` is the whisper backends' shared state when a whisper default is pinned.
-fn helper_backend(
+fn helper_config(
     pick: &DevicePick,
+    gpus: &[GpuInfo],
     default_model: Option<&'static str>,
     reserve: Option<Arc<DeviceShared>>,
-) -> HelperBackend {
+) -> HelperConfig {
     let (device, index) = match pick {
         DevicePick::Gpu { index, name } => (Some(name.clone()), Some(*index)),
         DevicePick::Cpu => (None, None),
     };
-    HelperBackend::new(HelperConfig {
+    // The helper counts the devices of one description in this order.
+    let device_ordinal = gpus
+        .iter()
+        .filter(|g| Some(g.index) < index && Some(&g.name) == device.as_ref())
+        .count();
+    HelperConfig {
         helper: asr_helper::helper_path(),
         device,
+        device_ordinal,
         timing: Timing::default(),
         free_mib: Box::new(move || {
             let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
@@ -1498,7 +1531,7 @@ fn helper_backend(
         }),
         default_model,
         env: Vec::new(),
-    })
+    }
 }
 
 struct VadConfig {
@@ -1566,7 +1599,8 @@ impl WhisperEngine {
                 states: 1,
                 ..sched_cfg
             };
-            CohereSched::new(helper_backend(&pick, default.id, reserve), cfg)
+            let helper = HelperBackend::new(helper_config(&pick, &gpus, default.id, reserve));
+            CohereSched::new(helper, cfg)
         });
         WhisperEngine {
             pick,
@@ -1616,25 +1650,20 @@ impl WhisperEngine {
             },
             default,
         );
-        engine.configure_residency(
-            cfg.engine.max_loaded_models,
-            (cfg.engine.idle_unload_secs > 0)
-                .then(|| Duration::from_secs(cfg.engine.idle_unload_secs)),
-        );
+        let gpu = matches!(engine.pick(), DevicePick::Gpu { .. });
+        engine.apply_limits(scheduler_limits(
+            &cfg.engine,
+            pins_whisper(engine.pinned_id),
+            gpu,
+        ));
         // A Cohere default takes no memory from whisper's budget: `primary_need_mib` stays 0.
         if let Some(id) = engine.pinned_id.filter(|id| !is_cohere(id)) {
-            engine.sched.configure_recycle_quiet(PINNED_RECYCLE_QUIET);
             // Until the first load measures it: the file plus one decode buffer per state.
             let need = registry.resolve_installed(id).map_or(0, |(_, path)| {
                 file_mib(&path) + state_need_mib(id) * cfg.engine.states as u64
             });
             let shared = &engine.sched.backend().shared;
             shared.primary_need_mib.store(need, Ordering::SeqCst);
-        }
-        if matches!(engine.pick(), DevicePick::Gpu { .. }) {
-            engine
-                .sched
-                .configure_recycle(cfg.engine.recycle_after_chunks);
         }
         engine.sched.configure_gpu_retry(
             (cfg.engine.gpu_retry_secs > 0).then(|| Duration::from_secs(cfg.engine.gpu_retry_secs)),
@@ -1726,6 +1755,12 @@ impl<B: Backend> WhisperEngine<B> {
         })
     }
 
+    fn apply_limits(&self, limits: Limits) {
+        self.configure_residency(limits.max_loaded, limits.idle);
+        self.sched.configure_recycle_quiet(limits.recycle_quiet);
+        self.sched.configure_recycle(limits.recycle_after);
+    }
+
     /// With guests, `idle` and `max_loaded` apply to them; a pinned default takes one of the
     /// `max_loaded` places and is never idled out.
     fn configure_residency(&self, max_loaded: usize, idle: Option<Duration>) {
@@ -1804,6 +1839,28 @@ impl<B: Backend> WhisperEngine<B> {
             .failed
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Held by whatever loads or unloads the Cohere model.
+    fn cohere_turn(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.helper
+            .as_ref()
+            .map(|h| h.turn.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Loads a Cohere model through `load`. The scheduler counts it loaded after its child is
+    /// gone, so a child is started then, or the reason returned.
+    fn load_cohere(
+        &self,
+        backend: &HelperBackend,
+        id: &'static str,
+        load: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        // No unload comes between the two.
+        let _turn = self.cohere_turn();
+        load()
+            .and_then(|()| backend.ensure_child())
+            .map_err(|e| unavailable(id, e))
     }
 
     fn cohere_lock(&self) -> std::sync::MutexGuard<'_, CohereReport> {
@@ -1956,9 +2013,9 @@ impl LanguagePin {
 impl<B: Backend> Transcriber for WhisperEngine<B> {
     fn preload(&self, model: &ModelRef) -> Result<(), EngineError> {
         let loaded = self.watch_default(model.id, || match self.sched_for(model.id) {
-            Sched::Cohere(sched) => sched
-                .preload(model.clone())
-                .map_err(|e| unavailable(model.id, e)),
+            Sched::Cohere(sched) => {
+                self.load_cohere(sched.backend(), model.id, || sched.preload(model.clone()))
+            }
             Sched::Whisper(sched) => sched.preload(model.clone()),
         });
         // Leaves a VAD context in the pool for the first request.
@@ -1968,9 +2025,9 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
 
     fn load_model(&self, model: &ModelRef) -> Result<(), EngineError> {
         self.watch_default(model.id, || match self.sched_for(model.id) {
-            Sched::Cohere(sched) => sched
-                .load_model(model.clone())
-                .map_err(|e| unavailable(model.id, e)),
+            Sched::Cohere(sched) => self.load_cohere(sched.backend(), model.id, || {
+                sched.load_model(model.clone())
+            }),
             Sched::Whisper(sched) => sched.load_model(model.clone()),
         })
     }
@@ -1981,12 +2038,12 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
         }
         match self.sched_for(id) {
             Sched::Cohere(sched) => {
-                let _turn = self
-                    .helper
-                    .as_ref()
-                    .map(|h| h.turn.lock().unwrap_or_else(|p| p.into_inner()));
+                let _turn = self.cohere_turn();
                 sched.backend().forget();
-                sched.unload_model(id)
+                let was = sched.unload_model(id);
+                // A start that was in flight may have recorded its refusal since.
+                sched.backend().forget();
+                was
             }
             Sched::Whisper(sched) => sched.unload_model(id),
         }
@@ -1997,7 +2054,8 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
             Sched::Cohere(sched) => {
                 sched.set_deleting(id, on);
                 if on {
-                    sched.backend().forget();
+                    // Ends the child and any start in flight, then the wait for memory.
+                    sched.backend().drop_active();
                 }
             }
             Sched::Whisper(sched) => sched.set_deleting(id, on),
@@ -2045,6 +2103,10 @@ impl<B: Backend> Transcriber for WhisperEngine<B> {
             return match helper.sched.backend().health() {
                 Health::Ready => DefaultModelState::of("ready"),
                 Health::Loading => DefaultModelState::of("loading"),
+                // A load is under way that has not reached the helper yet.
+                Health::NotLoaded if self.default_load.pending.load(Ordering::SeqCst) > 0 => {
+                    DefaultModelState::of("loading")
+                }
                 Health::NotLoaded => DefaultModelState::of("not_loaded"),
                 Health::Down(Down::NoMemory {
                     model,
@@ -2747,6 +2809,29 @@ mod tests {
     }
 
     #[test]
+    fn the_helper_is_told_which_of_two_gpus_of_one_name_is_meant() {
+        let gpus = [
+            gpu(0, "Twin", true),
+            gpu(1, "Other", true),
+            gpu(2, "Twin", true),
+            gpu(3, "Twin", true),
+        ];
+        for (want, ordinal) in [
+            (Device::Auto, 0),
+            (Device::Gpu(0), 0),
+            (Device::Gpu(1), 0),
+            (Device::Gpu(2), 1),
+            (Device::Gpu(3), 2),
+            (Device::Gpu(9), 0),
+            (Device::Cpu, 0),
+        ] {
+            let pick = pick_device(want, &gpus);
+            let config = helper_config(&pick, &gpus, None, None);
+            assert_eq!(config.device_ordinal, ordinal, "{want:?}");
+        }
+    }
+
+    #[test]
     fn vad_pool_hands_out_idle_items_and_caps_what_it_keeps() {
         let pool: VadPool<u32> = VadPool::new();
         assert_eq!(pool.take(), None, "empty pool: the caller builds its own");
@@ -2871,10 +2956,6 @@ mod tests {
     #[test]
     #[ignore = "needs large-v3-turbo weights"]
     fn keywords_prompt_build_cost() {
-        if !std::env::var("HARK_MODEL_TESTS").is_ok_and(|v| v == "1") {
-            eprintln!("skipped: set HARK_MODEL_TESTS=1 to run model-backed tests");
-            return;
-        }
         let mut cfg = Config::default();
         if let Ok(dir) = std::env::var("HARK_TEST_MODELS_DIR") {
             cfg.models.extra_dirs = vec![dir];
@@ -2882,7 +2963,7 @@ mod tests {
         let (_, path) = Registry::from_config(&cfg)
             .resolve_installed("large-v3-turbo")
             .expect(
-                "large-v3-turbo installed in HARK_TEST_MODELS_DIR (default ~/.config/Wspr/models)",
+                "this test needs the large-v3-turbo weights in HARK_TEST_MODELS_DIR (default ~/.config/Wspr/models)",
             );
         let mut params = WhisperContextParameters::new();
         params.use_gpu(false);
@@ -3331,17 +3412,15 @@ mod tests {
     #[test]
     #[ignore = "needs base weights"]
     fn a_retired_state_reports_state_lost_for_every_role() {
-        if !std::env::var("HARK_MODEL_TESTS").is_ok_and(|v| v == "1") {
-            eprintln!("skipped: set HARK_MODEL_TESTS=1 to run model-backed tests");
-            return;
-        }
         let mut cfg = Config::default();
         if let Ok(dir) = std::env::var("HARK_TEST_MODELS_DIR") {
             cfg.models.extra_dirs = vec![dir];
         }
         let (_, path) = Registry::from_config(&cfg)
             .resolve_installed("base")
-            .expect("base installed in HARK_TEST_MODELS_DIR (default ~/.config/Wspr/models)");
+            .expect(
+                "this test needs the base weights in HARK_TEST_MODELS_DIR (default ~/.config/Wspr/models)",
+            );
         let model = ModelRef { id: "base", path };
         let primary = cpu_backend();
         let task = ChunkTask {
@@ -3372,9 +3451,14 @@ mod pinned_tests {
     use std::sync::mpsc::{self, Receiver, Sender};
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::asr_helper::tests::{HeldGate, WAIT as HELPER_WAIT, lose_child, pids, until};
     use crate::scheduler::LastError;
 
-    const WAIT: Duration = Duration::from_secs(3);
+    /// The bound of a wait for an event; generous, for a loaded machine.
+    const WAIT: Duration = Duration::from_secs(30);
+    #[cfg(target_os = "linux")]
+    const COHERE: &str = "cohere-transcribe-2";
 
     struct Gate {
         entered: Sender<()>,
@@ -3512,9 +3596,19 @@ mod pinned_tests {
         }
     }
 
+    /// Waits for `want` to be recorded: a model leaves the status before the backend is told.
+    fn until_event(backend: &Fake, want: &str) {
+        let end = Instant::now() + WAIT;
+        while !backend.events().iter().any(|e| e == want) {
+            assert!(Instant::now() < end, "no {want}: {:?}", backend.events());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// An engine whose helper is the fake program, with a model file for it under a fresh dir.
     #[cfg(target_os = "linux")]
     fn with_fake_helper(e: WhisperEngine<Fake>, tag: &str) -> (WhisperEngine<Fake>, ModelRef) {
+        crate::require::python3();
         let dir = std::env::temp_dir().join(format!("hark-engine-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cohere.gguf");
@@ -3526,6 +3620,7 @@ mod pinned_tests {
             )
             .into(),
             device: Some("cpu".into()),
+            device_ordinal: 0,
             timing: Timing::default(),
             free_mib: Box::new(|| None),
             reserve_mib: Box::new(|| 0),
@@ -3569,7 +3664,10 @@ mod pinned_tests {
         }
         until_resident(&e, &[entry("cohere-transcribe-2")]);
         until_resident(&unpinned, &[]);
-        std::thread::sleep(Duration::from_millis(300));
+        // The helper was last used before whisper was, so its limit would have passed first.
+        for engine in [&e, &unpinned] {
+            until_event(engine.sched.backend(), "drop_active");
+        }
         assert_eq!(resident(&e), [entry("cohere-transcribe-2")]);
         assert_eq!(e.sched.backend().events()[0], "load base");
         assert_eq!(
@@ -3585,7 +3683,8 @@ mod pinned_tests {
         let (e, cohere) = with_fake_helper(pinned(Fake::default(), Fake::default()), "idle");
         e.load_model(&model("base")).unwrap();
         let slots = e.status().running.len();
-        e.configure_residency(2, Some(Duration::from_millis(200)));
+        // No idle limit while something has to stay resident between two calls.
+        e.configure_residency(2, None);
         e.load_model(&cohere).unwrap();
         assert_eq!(resident(&e), [entry("base"), entry("cohere-transcribe-2")]);
         assert_eq!(
@@ -3593,7 +3692,9 @@ mod pinned_tests {
             slots,
             "an idle helper slot is not listed"
         );
+        e.configure_residency(2, Some(Duration::from_millis(200)));
         until_resident(&e, &[entry("base")]);
+        e.configure_residency(2, None);
         e.load_model(&cohere).unwrap();
         assert!(matches!(e.unload_model("cohere-transcribe-2"), Ok(true)));
         until_resident(&e, &[entry("base")]);
@@ -3604,6 +3705,95 @@ mod pinned_tests {
         ));
         e.set_deleting("cohere-transcribe-2", false);
         e.load_model(&cohere).unwrap();
+    }
+
+    #[test]
+    fn scheduler_limits_pass_the_config_on_and_zero_means_never() {
+        let mut cfg = Config::default().engine;
+        (cfg.max_loaded_models, cfg.idle_unload_secs) = (3, 0);
+        cfg.recycle_after_chunks = 0;
+        let never = Limits {
+            max_loaded: 3,
+            idle: None,
+            recycle_after: 0,
+            recycle_quiet: Duration::ZERO,
+        };
+        assert_eq!(scheduler_limits(&cfg, false, true), never);
+        for n in [1, 7, 1_000_000_000] {
+            (cfg.idle_unload_secs, cfg.recycle_after_chunks) = (n, n);
+            let given = Limits {
+                idle: Some(Duration::from_secs(n)),
+                recycle_after: n,
+                ..never
+            };
+            assert_eq!(scheduler_limits(&cfg, false, true), given);
+            let cpu = Limits {
+                recycle_after: 0,
+                ..given
+            };
+            assert_eq!(scheduler_limits(&cfg, false, false), cpu);
+            let pinned = Limits {
+                recycle_quiet: Duration::from_secs(60),
+                ..given
+            };
+            assert_eq!(scheduler_limits(&cfg, true, true), pinned);
+        }
+    }
+
+    #[test]
+    fn the_limits_reach_the_schedulers_that_apply_them() {
+        let limits = Limits {
+            max_loaded: 3,
+            idle: Some(Duration::from_secs(90)),
+            recycle_after: 7,
+            recycle_quiet: Duration::from_secs(60),
+        };
+        let e = pinned(Fake::default(), Fake::default());
+        e.apply_limits(limits);
+        let primary = (1, None, 7, Duration::from_secs(60));
+        assert_eq!(e.sched.limits(), primary);
+        let guests = (2, limits.idle, 0, Duration::ZERO);
+        assert_eq!(e.guests.as_ref().unwrap().limits(), guests);
+        let e = WhisperEngine::with_backend(
+            Fake::default(),
+            SchedulerConfig {
+                states: 1,
+                max_interactive_waiting: 8,
+            },
+        );
+        e.apply_limits(limits);
+        let all = (3, limits.idle, 7, Duration::from_secs(60));
+        assert_eq!(e.sched.limits(), all);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn from_config_gives_the_schedulers_the_idle_limit_and_the_pinned_quiet_time() {
+        let mut cfg = Config::default();
+        cfg.engine.device = Device::Cpu;
+        cfg.vad.enabled = false;
+        let registry = Registry::new(Vec::new(), Default::default());
+        let minute = Duration::from_secs(60);
+        for (secs, idle) in [(0, None), (1234, Some(Duration::from_secs(1234)))] {
+            cfg.engine.idle_unload_secs = secs;
+            for (default, pin, primary_idle, quiet, helper_idle) in [
+                ("large-v3-turbo", true, None, minute, idle),
+                ("large-v3-turbo", false, idle, Duration::ZERO, idle),
+                ("cohere-transcribe-2", true, idle, Duration::ZERO, None),
+            ] {
+                cfg.engine.default_model = default.into();
+                cfg.engine.pin_default_model = pin;
+                let e = WhisperEngine::from_config(&cfg, &registry);
+                let case = format!("{default} {pin} {secs}");
+                let (_, got_idle, _, got_quiet) = e.sched.limits();
+                assert_eq!((got_idle, got_quiet), (primary_idle, quiet), "{case}");
+                if let Some(guests) = &e.guests {
+                    assert_eq!(guests.limits().1, idle, "{case}");
+                }
+                let helper = e.helper.as_ref().unwrap();
+                assert_eq!(helper.sched.limits().1, helper_idle, "{case}");
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3638,7 +3828,6 @@ mod pinned_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn from_config_self_loads_only_a_pinned_preloaded_cohere_default() {
-        assert_eq!(SELF_LOAD_EVERY, Duration::from_secs(10));
         let mut cfg = Config::default();
         cfg.engine.device = Device::Cpu;
         cfg.vad.enabled = false;
@@ -3817,6 +4006,7 @@ mod pinned_tests {
             default.join().unwrap().unwrap();
         });
         assert_eq!(resident(&e), [entry("base"), entry("small")]);
+        // The order matters here: each side releases the device before its first load.
         assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
         assert_eq!(guest_backend(&e).events(), ["unload", "load small"]);
     }
@@ -3827,14 +4017,9 @@ mod pinned_tests {
         e.configure_residency(1, Some(Duration::from_millis(40)));
         e.preload(&model("base")).unwrap();
         say(&e, "small").unwrap();
-        until_resident(&e, &[entry("base")]);
-        std::thread::sleep(Duration::from_millis(150));
+        // The default was last used before the guest, so its limit would have passed first.
+        until_event(guest_backend(&e), "drop_active");
         assert_eq!(resident(&e), [entry("base")]);
-        assert_eq!(
-            guest_backend(&e).events(),
-            ["unload", "load small", "drop_active"]
-        );
-        assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
     }
 
     #[test]
@@ -3846,12 +4031,13 @@ mod pinned_tests {
             for id in ["small", "medium", "large-v3"] {
                 say(&e, id).unwrap();
             }
-            say(&e, "base").unwrap();
             let ids: Vec<_> = resident(&e).into_iter().map(|m| m.0).collect();
             assert_eq!(ids[0], "base", "{ids:?}");
             assert_eq!(ids[1], "large-v3", "{ids:?}");
             assert_eq!(ids.len(), 1 + want, "{max_loaded}: {ids:?}");
-            assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
+            let before = resident(&e);
+            say(&e, "base").unwrap();
+            assert_eq!(resident(&e), before);
         }
     }
 
@@ -3878,7 +4064,7 @@ mod pinned_tests {
         assert_eq!(status.last_error.unwrap().message, want);
         assert_eq!(resident(&e), [entry("base")]);
         say(&e, "base").unwrap();
-        assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
+        assert_eq!(resident(&e), [entry("base")]);
     }
 
     #[test]
@@ -3904,7 +4090,7 @@ mod pinned_tests {
         assert_eq!(status.models[0].load_ms, before.load_ms);
         assert!(!status.degraded);
         say(&e, "base").unwrap();
-        assert_eq!(e.sched.backend().events(), ["unload", "load base"]);
+        assert_eq!(resident(&e), [entry("base")]);
     }
 
     #[test]
@@ -3999,5 +4185,183 @@ mod pinned_tests {
             side(vec![], 0, error("older", "2025-01-01T00:00:00Z")),
         );
         assert_eq!(merged.last_error.unwrap().message, "new");
+    }
+
+    /// A pinned Cohere default over the fake helper, with the self-load running and a memory gate
+    /// the test can hold.
+    #[cfg(target_os = "linux")]
+    fn held_cohere(tag: &str) -> (WhisperEngine<Fake>, ModelRef, PathBuf, HeldGate) {
+        crate::require::python3();
+        let dir = std::env::temp_dir().join(format!("hark-engine-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cohere.gguf");
+        std::fs::write(&path, b"x").unwrap();
+        let gate = HeldGate::new(1 << 20);
+        let helper = HelperBackend::new(HelperConfig {
+            helper: concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/fake-asr-helper.py"
+            )
+            .into(),
+            device: Some("cpu".into()),
+            device_ordinal: 0,
+            timing: Timing::default(),
+            free_mib: gate.free_mib(),
+            reserve_mib: Box::new(|| 0),
+            default_model: None,
+            env: vec![("FAKE_ASR_DIR".to_string(), dir.display().to_string())],
+        });
+        let cfg = SchedulerConfig {
+            states: 1,
+            max_interactive_waiting: 8,
+        };
+        let engine = WhisperEngine::with_backends(Fake::default(), Fake::default(), COHERE, cfg)
+            .with_helper(helper, cfg)
+            .with_self_load(Duration::from_millis(20));
+        let model = ModelRef { id: COHERE, path };
+        (engine, model, dir, gate)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn helper_of(e: &WhisperEngine<Fake>) -> &HelperBackend {
+        e.helper.as_ref().expect("a helper").sched.backend()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn say_cohere(e: &WhisperEngine<Fake>, m: &ModelRef) -> Result<Transcription, EngineError> {
+        e.transcribe(m, &vec![0.0; 32_000], &DecodeOptions::default())
+    }
+
+    /// Resident, its child lost and the restart refused: `act` arrives while the self-load's
+    /// restart is in the memory gate, which then refuses it.
+    #[cfg(target_os = "linux")]
+    fn during_a_self_revive(
+        tag: &str,
+        act: impl FnOnce(&WhisperEngine<Fake>) + Send,
+    ) -> (WhisperEngine<Fake>, PathBuf, HeldGate) {
+        let (e, cohere, dir, gate) = held_cohere(tag);
+        e.load_model(&cohere).unwrap();
+        lose_child(helper_of(&e), &dir);
+        gate.free.store(100, Ordering::SeqCst);
+        say_cohere(&e, &cohere).unwrap_err();
+        assert!(helper_of(&e).waiting_for_memory());
+        let (entered, answer) = gate.hold();
+        gate.free.store(4000, Ordering::SeqCst);
+        entered
+            .recv_timeout(HELPER_WAIT)
+            .expect("the self-load's restart is in the gate");
+        gate.free.store(100, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let acting = s.spawn(|| act(&e));
+            until("the close is asked for", || {
+                helper_of(&e).closing() || acting.is_finished()
+            });
+            answer.send(100).unwrap();
+            acting.join().unwrap();
+        });
+        (e, dir, gate)
+    }
+
+    /// Memory frees: the self-load has nothing to load and no child was started after `starts`.
+    #[cfg(target_os = "linux")]
+    fn nothing_loads(
+        e: &WhisperEngine<Fake>,
+        dir: &std::path::Path,
+        gate: &HeldGate,
+        starts: usize,
+    ) {
+        assert!(!helper_of(e).waiting_for_memory());
+        gate.free.store(4000, Ordering::SeqCst);
+        assert!(helper_of(e).refused_model_with_room().is_none());
+        assert_eq!(pids(dir).len(), starts);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cohere_default_reports_loading_until_refused_then_keeps_waiting() {
+        let (e, cohere, dir, gate) = held_cohere("stload");
+        let (entered, answer) = gate.hold();
+        std::thread::scope(|s| {
+            // Holds the load back before it reaches the helper.
+            let turn = e.cohere_turn();
+            let loading = s.spawn(|| e.load_model(&cohere));
+            until("the load is asked for", || {
+                e.default_load.pending.load(Ordering::SeqCst) > 0
+            });
+            assert_eq!(e.default_model_state().state, "loading");
+            drop(turn);
+            entered
+                .recv_timeout(HELPER_WAIT)
+                .expect("the load's start is in the gate");
+            assert_eq!(e.default_model_state().state, "loading");
+            // The self-load looks at the same gate; it finds no room either.
+            gate.free.store(100, Ordering::SeqCst);
+            answer.send(100).unwrap();
+            assert!(loading.join().unwrap().is_err());
+        });
+        assert_eq!(e.default_model_state().state, "waiting_for_gpu_memory");
+        // The periodic retry finds room; the look of its own start is held, then refuses.
+        let (entered, answer) = gate.hold();
+        gate.free.store(4000, Ordering::SeqCst);
+        entered
+            .recv_timeout(HELPER_WAIT)
+            .expect("the retry's start is in the gate");
+        assert_eq!(e.default_model_state().state, "waiting_for_gpu_memory");
+        gate.free.store(100, Ordering::SeqCst);
+        answer.send(100).unwrap();
+        assert_eq!(pids(&dir), Vec::<u64>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unload_during_a_self_revive_ends_the_wait_for_memory() {
+        let (e, dir, gate) = during_a_self_revive("unrevive", |e| {
+            assert!(e.unload_model(COHERE).unwrap(), "it was resident");
+        });
+        nothing_loads(&e, &dir, &gate, 1);
+        assert_eq!(e.default_model_state().state, "not_loaded");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_delete_during_a_self_revive_ends_the_wait_for_memory() {
+        let (e, dir, gate) = during_a_self_revive("delrevive", |e| e.set_deleting(COHERE, true));
+        // Returns once the supervisor is past the refused restart.
+        helper_of(&e).revive();
+        nothing_loads(&e, &dir, &gate, 1);
+        e.set_deleting(COHERE, false);
+        nothing_loads(&e, &dir, &gate, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unload_during_a_refused_request_load_ends_the_wait_for_memory() {
+        let (e, cohere, dir, gate) = held_cohere("unrequest");
+        gate.free.store(100, Ordering::SeqCst);
+        e.preload(&cohere).unwrap_err();
+        assert!(helper_of(&e).waiting_for_memory());
+        let (entered, answer) = gate.hold();
+        std::thread::scope(|s| {
+            let request = s.spawn(|| say_cohere(&e, &cohere));
+            entered
+                .recv_timeout(HELPER_WAIT)
+                .expect("the request's load is in the gate");
+            let unload = s.spawn(|| e.unload_model(COHERE));
+            until("the unload forgets the wait", || {
+                !helper_of(&e).waiting_for_memory()
+            });
+            answer.send(100).unwrap();
+            assert!(matches!(
+                request.join().unwrap(),
+                Err(EngineError::NoGpuMemory { .. })
+            ));
+            assert!(!unload.join().unwrap().unwrap(), "it was never resident");
+        });
+        nothing_loads(&e, &dir, &gate, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

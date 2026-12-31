@@ -18,14 +18,7 @@ pub fn test_models_dir() -> String {
     std::env::var("HARK_TEST_MODELS_DIR").unwrap_or_else(|_| "~/.config/Wspr/models".to_string())
 }
 
-pub fn model_tests_enabled() -> bool {
-    let on = std::env::var("HARK_MODEL_TESTS").is_ok_and(|v| v == "1");
-    if !on {
-        eprintln!("skipped: set HARK_MODEL_TESTS=1 to run model-backed tests");
-    }
-    on
-}
-
+/// A port that was free a moment ago; another process can take it before the daemon binds it.
 pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -39,6 +32,28 @@ pub fn scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// Fails with the reason when the fake speaker helper has no `python3` to run it.
+pub fn require_python3() {
+    let run = Command::new("python3").arg("--version").output();
+    assert!(
+        run.is_ok_and(|o| o.status.success()),
+        "this test needs python3 on PATH: the fake speaker-helper is a python script"
+    );
+}
+
+/// Makes `helper` (a `.sh` path) a link to a committed script that starts the fake speaker helper with `env`.
+/// A script written by the test itself could fail to run with "Text file busy".
+#[cfg(unix)]
+pub fn link_speaker_helper(helper: &Path, env: &[(&str, String)]) {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let mut data = format!("FAKE_HELPER='{fixtures}/fake-speaker-helper.py'\n");
+    for (k, v) in env {
+        data.push_str(&format!("export {k}='{v}'\n"));
+    }
+    std::fs::write(helper.with_extension("env"), data).unwrap();
+    std::os::unix::fs::symlink(format!("{fixtures}/fake-speaker-env.sh"), helper).unwrap();
 }
 
 pub struct Daemon {
@@ -127,8 +142,10 @@ impl Daemon {
         )
     }
 
+    /// The daemon's stdout and stderr, then `hark.log` for a daemon configured to log there.
     pub fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default()
+        let read = |name| std::fs::read_to_string(self.dir.join(name)).unwrap_or_default();
+        read("daemon.log") + &read("hark.log")
     }
 
     pub fn alive(&mut self) -> bool {
@@ -184,52 +201,66 @@ pub fn start_with(
     extra_dirs: &str,
     env: &[(&str, String)],
 ) -> Daemon {
-    // free_port can race other processes for the port; retry on a lost race.
-    for attempt in 1.. {
-        let dir = scratch(tag);
-        std::fs::create_dir_all(dir.join("models")).unwrap();
-        let port = free_port();
-        let cfg = config_text(
-            &dir,
-            &format!("127.0.0.1:{port}"),
-            server_extra,
-            extra,
-            extra_dirs,
-        );
-        match try_start_in(dir, port, &cfg, env) {
-            Ok(d) => return d,
-            Err(log) if attempt < 5 && log.contains("is already in use") => continue,
-            Err(log) => panic!("daemon exited early:\n{log}"),
-        }
-    }
-    unreachable!()
+    let dir = scratch(tag);
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let port = free_port();
+    let cfg = config_text(
+        &dir,
+        &format!("127.0.0.1:{port}"),
+        server_extra,
+        extra,
+        extra_dirs,
+    );
+    start_in(dir, port, &cfg, env)
 }
 
+/// Starts a daemon in a prepared `dir` on the `port` named in `config` and waits for /health.
 pub fn start_in(dir: PathBuf, port: u16, config: &str, env: &[(&str, String)]) -> Daemon {
-    try_start_in(dir, port, config, env).unwrap_or_else(|log| panic!("daemon exited early:\n{log}"))
+    wait_ready(dir, port, config, env, |d| {
+        agent()
+            .get(&d.url("/health"))
+            .call()
+            .is_ok_and(|r| r.status() == 200)
+    })
 }
 
-/// Starts the daemon and waits for /health; `Err` holds the log when it exits first.
-pub fn try_start_in(
+/// Like `start_in`, but returns once the daemon holds its port, without waiting for a preload.
+pub fn spawn_bound(dir: PathBuf, port: u16, config: &str, env: &[(&str, String)]) -> Daemon {
+    wait_ready(dir, port, config, env, |_| true)
+}
+
+/// Spawns the daemon until it holds a port and `ready` answers true; a port that another process
+/// took is replaced by a new one, so callers read the port from the result.
+fn wait_ready(
     dir: PathBuf,
     port: u16,
     config: &str,
     env: &[(&str, String)],
-) -> Result<Daemon, String> {
-    let child = spawn(&dir, config, env);
+    ready: impl Fn(&Daemon) -> bool,
+) -> Daemon {
+    let mut config = config.to_string();
+    let child = spawn(&dir, &config, env);
     let mut d = Daemon { child, port, dir };
+    let mut attempts = 1;
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if !d.alive() {
-            return Err(d.log());
+            let log = d.log();
+            assert!(
+                attempts < 5 && log.contains("is already in use"),
+                "daemon exited early:\n{log}"
+            );
+            attempts += 1;
+            let port = free_port();
+            config = config.replace(&format!(":{}\"", d.port), &format!(":{port}\""));
+            d.port = port;
+            d.child = spawn(&d.dir, &config, env);
+        } else if d.log().contains("vocabulary profile loaded") && ready(&d) {
+            // That line follows the bind, so what answers on the port is this child.
+            return d;
         }
-        if let Ok(r) = agent().get(&d.url("/health")).call()
-            && r.status() == 200
-        {
-            return Ok(d);
-        }
-        assert!(Instant::now() < deadline, "no /health:\n{}", d.log());
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(Instant::now() < deadline, "daemon not ready:\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

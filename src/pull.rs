@@ -123,6 +123,8 @@ fn resolve_location(from: &str, location: &str) -> String {
 
 pub struct HfFetch {
     agent: ureq::Agent,
+    /// The URL check of every hop, `url_allowed`; tests replace it to reach a local stub.
+    allow: fn(&str, bool) -> bool,
 }
 
 impl Default for HfFetch {
@@ -133,6 +135,7 @@ impl Default for HfFetch {
                 .timeout_connect(Duration::from_secs(15))
                 .timeout_read(Duration::from_secs(60))
                 .build(),
+            allow: url_allowed,
         }
     }
 }
@@ -141,7 +144,7 @@ impl Fetch for HfFetch {
     fn open(&self, url: &str) -> Result<Download, PullError> {
         let mut current = url.to_string();
         for hop in 0..=MAX_REDIRECTS {
-            if !url_allowed(&current, hop > 0) {
+            if !(self.allow)(&current, hop > 0) {
                 return Err(PullError::Network(format!(
                     "refusing to download from {}",
                     current.split('?').next().unwrap_or("")
@@ -525,6 +528,115 @@ mod tests {
         assert_eq!(parsed.host_str(), Some("evil.com"));
     }
 
+    /// Answers each request with `reply(path)` (status line, headers and body) and records the paths.
+    fn stub(reply: fn(&str, &str) -> String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, at) = (seen.clone(), base.clone());
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0u8];
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head);
+                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                log.lock().unwrap().push(path.clone());
+                let _ = s.write_all(reply(&at, &path).as_bytes());
+            }
+        });
+        (base, seen)
+    }
+
+    /// `/a` redirects to `/b?token=1` (relative), `/b` to `/c` (absolute), `/c` is the file.
+    fn two_hops(base: &str, path: &str) -> String {
+        let moved = |status: &str, to: String| {
+            format!(
+                "HTTP/1.1 {status}\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        };
+        match path {
+            "/a" => moved("302 Found", "/b?token=1".into()),
+            "/b?token=1" => moved("307 Temporary Redirect", format!("{base}/c")),
+            _ => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata".into(),
+        }
+    }
+
+    thread_local! {
+        /// The `(url, redirect)` of every check `open` made on this thread.
+        static CHECKED: std::cell::RefCell<Vec<(String, bool)>> = Default::default();
+    }
+
+    fn record(url: &str, redirect: bool) -> bool {
+        CHECKED.with_borrow_mut(|c| c.push((url.to_string(), redirect)));
+        true
+    }
+
+    #[test]
+    fn the_default_fetch_refuses_a_url_off_the_allowlist_without_a_request() {
+        let (base, seen) = stub(two_hops);
+        let err = HfFetch::default()
+            .open(&format!("{base}/a?sig=secret"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            PullError::Network(format!("refusing to download from {base}/a"))
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_http_client_hands_a_redirect_back_without_following_it() {
+        let (base, seen) = stub(two_hops);
+        let resp = HfFetch::default()
+            .agent
+            .get(&format!("{base}/a"))
+            .call()
+            .unwrap();
+        assert_eq!(resp.status(), 302);
+        assert_eq!(*seen.lock().unwrap(), ["/a"]);
+    }
+
+    #[test]
+    fn the_first_url_and_every_redirect_hop_are_checked() {
+        let (base, seen) = stub(two_hops);
+        let fetch = HfFetch {
+            allow: record,
+            ..HfFetch::default()
+        };
+        let mut dl = fetch.open(&format!("{base}/a")).unwrap();
+        let mut body = String::new();
+        dl.body.read_to_string(&mut body).unwrap();
+        assert_eq!((body.as_str(), dl.length), ("data", Some(4)));
+        assert_eq!(
+            CHECKED.take(),
+            [
+                (format!("{base}/a"), false),
+                (format!("{base}/b?token=1"), true),
+                (format!("{base}/c"), true),
+            ]
+        );
+        assert_eq!(*seen.lock().unwrap(), ["/a", "/b?token=1", "/c"]);
+    }
+
+    #[test]
+    fn a_redirect_hop_off_the_allowlist_is_never_requested() {
+        let (base, seen) = stub(two_hops);
+        let fetch = HfFetch {
+            allow: |url, _| !url.ends_with("/b?token=1"),
+            ..HfFetch::default()
+        };
+        let err = fetch.open(&format!("{base}/a")).err().unwrap();
+        assert_eq!(
+            err,
+            PullError::Network(format!("refusing to download from {base}/b"))
+        );
+        assert_eq!(*seen.lock().unwrap(), ["/a"]);
+    }
+
     #[test]
     fn redirect_locations_resolve_like_the_url_parser() {
         assert_eq!(
@@ -579,7 +691,8 @@ mod tests {
         let started = Instant::now();
         let err = pull_within(&dir, &spec, &Slow, Duration::from_millis(300)).unwrap_err();
         assert!(matches!(err, PullError::Timeout(_)), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Without the deadline this drip takes hours.
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert!(!dir.join("ggml-test.bin.part").exists());
         assert!(!dir.join("ggml-test.bin").exists());
         std::fs::remove_dir_all(dir).ok();
@@ -651,7 +764,19 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 pulls.run("k", || {
                     ran.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(300));
+                    // The map, the leader and three followers hold the cell once all have joined.
+                    let end = Instant::now() + Duration::from_secs(20);
+                    while pulls
+                        .inflight
+                        .lock()
+                        .unwrap()
+                        .get("k")
+                        .map_or(0, Arc::strong_count)
+                        < 5
+                    {
+                        assert!(Instant::now() < end, "the followers never joined");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     Ok(PullOutcome::Downloaded { bytes: 1 })
                 })
             }));

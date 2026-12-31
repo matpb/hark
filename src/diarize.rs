@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::config::{Config, expand_tilde};
 use crate::models::Registry;
 use crate::scheduler::StatusReport;
+use crate::server::strip_paths;
 
 pub const SLOTS_MAX: u32 = 8;
 /// Most samples the helper accepts in one frame (10 s at 16 kHz).
@@ -27,7 +28,7 @@ const MAX_TURNS: usize = 20_000;
 const FILE_TIMEOUT_FLOOR: Duration = Duration::from_secs(60);
 /// Samples per 64 KiB stdin block of a file pass.
 const BLOCK_SAMPLES: usize = 16_384;
-/// A speaker with less speech than this gets no voiceprint (spec 5.2).
+/// A speaker with less speech than this gets no voiceprint.
 const MIN_PRINT_SECS: f64 = 5.0;
 const SAMPLE_RATE: f64 = 16_000.0;
 
@@ -36,7 +37,8 @@ const DIAR_PARAM: &str = "x_diarize";
 const SESSION_PARAM: &str = "x_diarize_session";
 const EMBED_PARAM: &str = "x_embeddings";
 
-/// A 400 on a diarization route: `param` and `code` follow the contract of spec 16.4.
+/// A 400 on a diarization route: `param` names the request field and `code` is a stable identifier
+/// of the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiarError {
     pub param: &'static str,
@@ -1128,7 +1130,7 @@ fn helper_message(message: &str, fallback: &str) -> String {
     if message.is_empty() {
         fallback.to_string()
     } else {
-        message.to_string()
+        strip_paths(message)
     }
 }
 

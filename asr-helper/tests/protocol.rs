@@ -697,9 +697,26 @@ fn only_the_exact_vulkan_description_is_picked() {
         ("vulkan", "GPU A"),
         ("vulkan", "GPU A"),
     ];
-    assert_eq!(find_device(devices, "GPU A"), Some(3));
+    assert_eq!(find_device(devices, "GPU A", 0), Some(3));
     for wanted in ["GPU", "gpu a", "GPU A ", ""] {
-        assert_eq!(find_device(devices, wanted), None, "{wanted:?}");
+        assert_eq!(find_device(devices, wanted, 0), None, "{wanted:?}");
     }
-    assert_eq!(find_device([], "GPU A"), None);
+    assert_eq!(find_device([], "GPU A", 0), None);
+}
+
+#[test]
+fn the_ordinal_counts_the_vulkan_devices_of_that_description() {
+    let devices = [
+        ("vulkan", "GPU A"),
+        ("vulkan", "GPU B"),
+        ("cuda", "GPU A"),
+        ("vulkan", "GPU A"),
+        ("vulkan", "GPU A"),
+    ];
+    for (ordinal, index) in [(0, Some(0)), (1, Some(3)), (2, Some(4)), (3, None)] {
+        assert_eq!(find_device(devices, "GPU A", ordinal), index, "{ordinal}");
+    }
+    assert_eq!(find_device(devices, "GPU B", 0), Some(1));
+    assert_eq!(find_device(devices, "GPU B", 1), None);
+    assert_eq!(find_device(devices, "GPU A", usize::MAX), None);
 }

@@ -49,7 +49,7 @@ if argv and argv[0] == "embed":
     data = sys.stdin.buffer.read()
     record_argv({"turns": turns, "turns_path": turns_path, "samples": len(data) // 4})
     if os.environ.get("FAKE_OPEN_EXIT"):
-        out({"type": "error", "code": os.environ.get("FAKE_ERR_CODE", "x"), "message": "fake embed failure"})
+        out({"type": "error", "code": os.environ.get("FAKE_ERR_CODE", "x"), "message": os.environ.get("FAKE_ERR_MSG", "fake embed failure")})
         sys.exit(int(os.environ["FAKE_OPEN_EXIT"]))
     out({"type": "hello", "protocol": 1, "preset": "embed", "device": "cpu", "vram_mib": 0, "embeddings": True})
     prints = {}
@@ -65,7 +65,7 @@ if arg("--preset") == "offline":
     code = os.environ.get("FAKE_EXIT_" + side)
     if code:
         note("FAKE_RUNS_FILE", json.dumps({"device": dev, "samples": 0, "exit": int(code)}))
-        out({"type": "error", "code": os.environ.get("FAKE_ERR_" + side, "x"), "message": "fake " + side + " refusal"})
+        out({"type": "error", "code": os.environ.get("FAKE_ERR_" + side, "x"), "message": os.environ.get("FAKE_ERR_MSG", "fake " + side + " refusal")})
         sys.exit(int(code))
     prior = 0
     if os.environ.get("FAKE_RUNS_FILE") and os.path.exists(os.environ["FAKE_RUNS_FILE"]):
@@ -80,6 +80,11 @@ if arg("--preset") == "offline":
     out({"type": "hello", "protocol": 1, "preset": "offline", "device": "cpu" if dev == "cpu" else "gpu:" + dev, "load_secs": 0.25, "vram_mib": 0, "rss_mib": 50, "embeddings": arg("--embeddings") == "true"})
     if os.environ.get("FAKE_SLEEP"):
         time.sleep(float(os.environ["FAKE_SLEEP"]))
+    if os.environ.get("FAKE_HOLD"):
+        # Until the test creates `release` beside the runs file, or removes that directory.
+        rig = os.path.dirname(os.environ["FAKE_RUNS_FILE"])
+        while os.path.isdir(rig) and not os.path.exists(os.path.join(rig, "release")):
+            time.sleep(0.01)
     if os.environ.get("FAKE_GARBAGE_" + side):
         sys.stdout.write("not json at all\n")
         sys.stdout.flush()

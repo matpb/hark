@@ -1,5 +1,5 @@
-//! Model-backed: the real `speaker-helper` on a meeting recording. Runs only with `HARK_DIAR_TESTS=1`;
-//! needs HARK_SPEAKER_HELPER, HARK_DIAR_MODEL, HARK_EMBED_MODEL and HARK_DIAR_WAV.
+//! Model-backed: the real `speaker-helper` on a meeting recording, ignored by default; scripts/test.sh runs it
+//! with `HARK_DIAR_TESTS=1`. Needs HARK_SPEAKER_HELPER, HARK_DIAR_MODEL, HARK_EMBED_MODEL and HARK_DIAR_WAV.
 
 #![cfg(unix)]
 
@@ -67,11 +67,8 @@ fn build_app(tag: &str) -> (axum::Router, std::path::PathBuf) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HARK_SPEAKER_HELPER, HARK_DIAR_MODEL, HARK_EMBED_MODEL and HARK_DIAR_WAV"]
 async fn real_helper_finds_two_speakers_and_unit_vectors() {
-    if !std::env::var("HARK_DIAR_TESTS").is_ok_and(|v| v == "1") {
-        eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
-        return;
-    }
     let _gate = GATE.lock().await;
     let (app, dir) = build_app("sessions");
 
@@ -137,11 +134,8 @@ async fn real_helper_finds_two_speakers_and_unit_vectors() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HARK_SPEAKER_HELPER, HARK_DIAR_MODEL, HARK_EMBED_MODEL and HARK_DIAR_WAV"]
 async fn file_pass_equals_the_helper_run_directly() {
-    if !std::env::var("HARK_DIAR_TESTS").is_ok_and(|v| v == "1") {
-        eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
-        return;
-    }
     let _gate = GATE.lock().await;
     let (app, dir) = build_app("file");
     let all = hark::audio::decode_wav(&std::fs::read(env("HARK_DIAR_WAV")).unwrap()).unwrap();
@@ -361,11 +355,8 @@ fn check_diarized(got: &Value, plain: &Value) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HARK_SPEAKER_HELPER, HARK_DIAR_MODEL, HARK_EMBED_MODEL and HARK_DIAR_WAV and the large-v3-turbo weights"]
 async fn transcriptions_diarized_json_has_speakers_on_a_real_meeting() {
-    if !std::env::var("HARK_DIAR_TESTS").is_ok_and(|v| v == "1") {
-        eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
-        return;
-    }
     let _gate = GATE.lock().await;
     let (app, dir, engine) = build_app_with_whisper("transcribe");
     let all = hark::audio::decode_wav(&std::fs::read(env("HARK_DIAR_WAV")).unwrap()).unwrap();
@@ -390,11 +381,8 @@ async fn transcriptions_diarized_json_has_speakers_on_a_real_meeting() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HARK_SPEAKER_HELPER, HARK_DIAR_MODEL, HARK_EMBED_MODEL and HARK_DIAR_WAV and the large-v3-turbo weights"]
 async fn a_job_with_x_diarize_comes_back_with_speakers_and_stores_its_turns() {
-    if !std::env::var("HARK_DIAR_TESTS").is_ok_and(|v| v == "1") {
-        eprintln!("skipped: set HARK_DIAR_TESTS=1 to run the diarization model test");
-        return;
-    }
     let _gate = GATE.lock().await;
     let (app, dir, engine) = build_app_with_whisper("job");
     let all = hark::audio::decode_wav(&std::fs::read(env("HARK_DIAR_WAV")).unwrap()).unwrap();

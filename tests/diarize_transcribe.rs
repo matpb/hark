@@ -2,7 +2,6 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -23,10 +22,8 @@ use hark::scheduler::{DeviceStatus, StatusReport};
 use hark::server::{AppState, router};
 use hark::vocabulary::VocabularyStore;
 
-const FAKE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/fake-speaker-helper.py"
-);
+mod support;
+
 const DIAR_FILE: &str = "Nemotron-3-Diarization.q8_0.gguf";
 
 /// Slot 1 speaks first (letter A), slot 0 second (letter B).
@@ -166,6 +163,7 @@ impl Drop for Rig {
 }
 
 fn rig(tag: &str, o: Opts) -> Rig {
+    support::require_python3();
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "hark-diar-tx-{}-{tag}-{}",
@@ -180,15 +178,9 @@ fn rig(tag: &str, o: Opts) -> Rig {
     }
     let helper = dir.join("helper.sh");
     if o.helper {
-        let mut script = String::from("#!/bin/sh\n");
         let mut env = vec![("FAKE_RUNS_FILE", dir.join("runs.txt").display().to_string())];
         env.extend(o.env.iter().map(|(k, v)| (*k, v.to_string())));
-        for (k, v) in env {
-            script.push_str(&format!("export {k}='{v}'\n"));
-        }
-        script.push_str(&format!("exec python3 '{FAKE}' \"$@\"\n"));
-        std::fs::write(&helper, script).unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::link_speaker_helper(&helper, &env);
     }
     let mut cfg = Config::default();
     cfg.jobs.dir = dir.join("jobs").display().to_string();

@@ -734,13 +734,18 @@ impl JobManager {
 
     /// Starts the runner thread: queued jobs one at a time, then the hourly expiry sweep.
     pub fn start(self: &Arc<Self>) {
+        self.start_sweeping(SWEEP_EVERY);
+    }
+
+    /// `start` with the expiry sweep every `every`.
+    fn start_sweeping(self: &Arc<Self>, every: Duration) {
         let Some(rx) = self.rx.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             return;
         };
         let me = self.clone();
         let handle = std::thread::Builder::new()
             .name("hark-jobs".into())
-            .spawn(move || me.runner(rx))
+            .spawn(move || me.runner(rx, every))
             .expect("spawn job runner");
         *self.thread.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
         let _ = self.wake.send(());
@@ -801,14 +806,17 @@ impl JobManager {
         let rec = JobRecord::new(id, options, source, now_ms());
         {
             let mut st = self.state();
-            if let Err(e) = self.check_queue(&st) {
+            let stored = self
+                .check_queue(&st)
+                .and_then(|()| self.store.write_job(&rec).map_err(JobError::from));
+            if let Err(e) = stored {
                 drop(st);
+                // The staged upload has no job to own it; a `path` source is left alone.
                 if matches!(rec.source, Some(Source::Upload { .. })) {
                     self.store.delete(&rec.id);
                 }
                 return Err(e);
             }
-            self.store.write_job(&rec)?;
             st.jobs.insert(rec.id.clone(), rec.clone());
         }
         let _ = self.wake.send(());
@@ -918,8 +926,8 @@ impl JobManager {
         expired.len()
     }
 
-    fn runner(self: Arc<Self>, rx: Receiver<()>) {
-        let mut next_sweep = Instant::now() + SWEEP_EVERY;
+    fn runner(self: Arc<Self>, rx: Receiver<()>, every: Duration) {
+        let mut next_sweep = Instant::now() + every;
         while !self.shutdown.load(Ordering::SeqCst) {
             if let Some(id) = self.claim_next() {
                 self.run_job(&id);
@@ -932,7 +940,7 @@ impl JobManager {
             }
             if Instant::now() >= next_sweep {
                 self.sweep_expired(now_ms());
-                next_sweep = Instant::now() + SWEEP_EVERY;
+                next_sweep = Instant::now() + every;
             }
         }
     }
@@ -983,12 +991,19 @@ impl JobManager {
             .map(|c| c.cancel.clone())
             .unwrap_or_default();
         tracing::info!(job = %id, "job started");
-        let outcome = self.run_job_inner(id, &cancel);
+        let outcome = match self.run_job_inner(id, &cancel) {
+            // A decoder or helper may be stopped along with the daemon; that is not the job's failure.
+            Err(Stop::Failed(msg)) if self.shutdown.load(Ordering::SeqCst) => {
+                tracing::warn!(job = %id, error = %msg, "job failed during shutdown; it is retried");
+                Err(Stop::Halted)
+            }
+            outcome => outcome,
+        };
         match outcome {
             Ok(()) => tracing::info!(job = %id, "job succeeded"),
             Err(Stop::Failed(msg)) => {
                 tracing::warn!(job = %id, error = %msg, "job failed");
-                let message = msg.clone();
+                let message = crate::server::strip_any_path(msg);
                 if self.update_running(id, |r| {
                     r.status = Status::Failed;
                     r.error = Some(message);
@@ -1233,6 +1248,10 @@ impl JobManager {
             Ok(Err(e)) => DiarStatus::failed(e.code),
             Err(_) => DiarStatus::failed("diarization_failed"),
         };
+        // A failure recorded during shutdown would stop the pass from running again after the restart.
+        if outcome.status == DiarState::Failed && self.shutdown.load(Ordering::SeqCst) {
+            return Err(Stop::Halted);
+        }
         if self.update_running(id, |r| r.diarization = Some(outcome)) {
             Ok(())
         } else {
@@ -1419,7 +1438,8 @@ mod tests {
         registry: Arc<Registry>,
         engine: Arc<dyn Transcriber>,
     ) -> Arc<JobManager> {
-        for _ in 0..100 {
+        let end = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < end {
             match JobManager::open(cfg.clone(), registry.clone(), engine.clone()) {
                 Ok(m) => return m,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1458,6 +1478,79 @@ mod tests {
         m.state().jobs.insert(id.into(), rec);
     }
 
+    /// Fake engine whose every chunk fails with a message that names a model file.
+    struct PathError;
+
+    impl Transcriber for PathError {
+        fn transcribe(
+            &self,
+            _m: &ModelRef,
+            _a: &[f32],
+            _o: &DecodeOptions,
+        ) -> Result<Transcription, EngineError> {
+            Err(EngineError::Run(
+                "cannot load /srv/My Models/x.gguf: bad magic".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn an_engine_error_reaches_the_job_without_the_path() {
+        let (m, base) = manager("error-path", Arc::new(PathError));
+        let id = "job_aaaaaaaaaaaaaaaa";
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/jfk.wav"),
+            base.join("jfk.wav"),
+        )
+        .unwrap();
+        let path = base.join("jfk.wav").display().to_string();
+        m.submit(id.into(), opts(), Source::Path { path }).unwrap();
+        m.start();
+        let rec = wait_for(&m, id, Status::Failed);
+        let want = "transcription failed: cannot load <path> bad magic";
+        assert_eq!(rec.error.as_deref(), Some(want));
+        assert_eq!(rec.view()["error"], json!(want));
+        m.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_speaker_pass_failing_during_a_stop_is_not_recorded() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (m, dir) = manager("diar-stop", fake());
+        let id = "job_aaaaaaaaaaaaaaaa";
+        let options = JobOptions {
+            diarize: true,
+            ..opts()
+        };
+        let source = Source::Path { path: "/x".into() };
+        m.submit(id.into(), options, source).unwrap();
+        assert_eq!(m.claim_next().as_deref(), Some(id));
+        let running = DiarStatus::of(DiarState::Running);
+        assert!(m.update_running(id, |r| r.diarization = Some(running.clone())));
+        let handle = rt.spawn(async {
+            Err(DiarError {
+                param: "x_diarize",
+                code: "diarization_failed",
+                message: "killed".into(),
+            })
+        });
+        let end = Instant::now() + Duration::from_secs(20);
+        while !handle.is_finished() {
+            assert!(Instant::now() < end, "the pass never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut pass = Some(Pass {
+            handle,
+            rt: rt.handle().clone(),
+        });
+        m.begin_shutdown();
+        let settled = m.settle_diarization(id, &mut pass, true, &AtomicBool::new(false));
+        assert!(matches!(settled, Err(Stop::Halted)));
+        assert_eq!(m.get(id).unwrap().diarization, Some(running));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_second_open_on_the_same_jobs_dir_is_refused_and_touches_nothing() {
         let (m, base) = manager("lock", fake());
@@ -1486,6 +1579,34 @@ mod tests {
             Status::Queued,
             "the lock is released with the first manager"
         );
+    }
+
+    #[test]
+    fn a_submit_that_cannot_write_job_json_leaves_no_staged_upload() {
+        let (m, base) = manager("submit-fail", fake());
+        let id = "job_aaaaaaaaaaaaaaaa";
+        let file = m.stage_upload(id, b"some audio").unwrap();
+        // A directory where job.json goes: the rename onto it fails.
+        std::fs::create_dir(m.store.job_dir(id).join("job.json")).unwrap();
+        let err = m
+            .submit(id.into(), opts(), Source::Upload { file })
+            .unwrap_err();
+        assert!(matches!(err, JobError::Io(_)), "{err:?}");
+        assert!(!m.store.job_dir(id).exists());
+        assert!(m.get(id).is_none());
+
+        let audio = base.join("talk.wav");
+        std::fs::write(&audio, b"the original").unwrap();
+        let id = "job_bbbbbbbbbbbbbbbb";
+        std::fs::create_dir_all(m.store.job_dir(id).join("job.json")).unwrap();
+        let path = audio.display().to_string();
+        let err = m
+            .submit(id.into(), opts(), Source::Path { path })
+            .unwrap_err();
+        assert!(matches!(err, JobError::Io(_)), "{err:?}");
+        assert!(m.get(id).is_none());
+        assert_eq!(std::fs::read(&audio).unwrap(), b"the original");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -1686,6 +1807,65 @@ mod tests {
         );
     }
 
+    /// A manager over the jobs directory of `base` that keeps results for two days.
+    fn keeping_two_days(base: &std::path::Path) -> Arc<JobManager> {
+        let mut cfg = Config::default();
+        cfg.jobs.dir = base.join("jobs").display().to_string();
+        cfg.jobs.keep_results_days = 2;
+        let registry = Arc::new(Registry::new(vec![base.join("models")], Default::default()));
+        reopen(Arc::new(cfg), registry, fake())
+    }
+
+    #[test]
+    fn a_start_removes_the_results_older_than_keep_results_days() {
+        let (m, base) = manager("keep-start", fake());
+        let ago = |days| now_ms() - days * DAY_MS;
+        finished_job(&m, "job_aaaaaaaaaaaaaaaa", Status::Succeeded, ago(3));
+        finished_job(&m, "job_bbbbbbbbbbbbbbbb", Status::Succeeded, ago(1));
+        let mut running = JobRecord::new(
+            "job_cccccccccccccccc".into(),
+            opts(),
+            Source::Path { path: "/x".into() },
+            1,
+        );
+        running.status = Status::Running;
+        m.store.write_job(&running).unwrap();
+        drop(m);
+
+        let again = keeping_two_days(&base);
+        assert!(again.get("job_aaaaaaaaaaaaaaaa").is_none());
+        assert!(!again.store.job_dir("job_aaaaaaaaaaaaaaaa").exists());
+        assert!(again.get("job_bbbbbbbbbbbbbbbb").is_some());
+        assert!(again.get("job_cccccccccccccccc").is_some());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_periodic_sweep_removes_old_results_and_never_a_running_job() {
+        let (m, base) = manager("keep-sweep", fake());
+        drop(m);
+        let m = keeping_two_days(&base);
+        m.start_sweeping(Duration::from_millis(10));
+        let ago = |days| now_ms() - days * DAY_MS;
+        finished_job(&m, "job_bbbbbbbbbbbbbbbb", Status::Succeeded, ago(1));
+        // A finish time on a running job, so that only its status protects it.
+        finished_job(&m, "job_cccccccccccccccc", Status::Running, ago(3));
+        finished_job(&m, "job_aaaaaaaaaaaaaaaa", Status::Succeeded, ago(3));
+        let dir = m.store.job_dir("job_aaaaaaaaaaaaaaaa");
+        let end = Instant::now() + Duration::from_secs(20);
+        while dir.exists() {
+            assert!(Instant::now() < end, "the old result was never swept");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        m.stop();
+        assert!(m.get("job_aaaaaaaaaaaaaaaa").is_none());
+        for kept in ["job_bbbbbbbbbbbbbbbb", "job_cccccccccccccccc"] {
+            assert!(m.get(kept).is_some(), "{kept}");
+            assert!(m.store.job_dir(kept).exists(), "{kept}");
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn list_is_newest_first_and_filters_by_status() {
         let (m, _) = manager("list", fake());
@@ -1755,7 +1935,7 @@ mod tests {
         assert_eq!(done.progress, 1.0);
         assert_eq!(done.audio_seconds, Some(3.0));
         assert!(done.finished_ms.is_some() && done.started_ms.is_some());
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(20);
         while m.store.audio_path(&rec.id).exists() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1772,6 +1952,7 @@ mod tests {
 
     #[test]
     fn a_job_that_cannot_decode_fails_with_a_message() {
+        crate::require::ffmpeg();
         let (m, base) = manager("fail", fake());
         let junk = base.join("junk.bin");
         std::fs::write(&junk, b"definitely not audio").unwrap();

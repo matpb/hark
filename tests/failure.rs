@@ -1,5 +1,5 @@
 //! Failure handling ("fails safe"): each test starts the real `hark` binary and drives it over HTTP.
-//! Tests that need weights or a Vulkan GPU run with `HARK_MODEL_TESTS=1`; the rest always run.
+//! Tests that need weights or a Vulkan GPU are ignored by default (`--include-ignored`); the rest always run.
 
 #![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
@@ -82,14 +82,9 @@ fn load_base(d: &Daemon) {
 /// Statement 6(a): the allocation of the model buffer fails at load; the request still succeeds.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs the base weights and a discrete Vulkan GPU"]
 fn gpu_oom_at_load_falls_back_to_cpu_once_and_the_request_succeeds() {
-    if !model_tests_enabled() {
-        return;
-    }
-    if !have_discrete_gpu() {
-        eprintln!("skipped: no Vulkan GPU");
-        return;
-    }
+    assert!(have_discrete_gpu(), "needs a discrete Vulkan GPU");
     let deny = scratch("oom-load-flag").join("deny");
     std::fs::write(&deny, b"").unwrap();
     let d = start_with_models(
@@ -140,14 +135,9 @@ fn gpu_oom_at_load_falls_back_to_cpu_once_and_the_request_succeeds() {
 /// Statement 6(b): the load succeeds on the GPU, then a device-local allocation fails during `full`.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs the base weights and a discrete Vulkan GPU"]
 fn gpu_oom_during_full_falls_back_to_cpu_for_that_chunk_and_the_request_succeeds() {
-    if !model_tests_enabled() {
-        return;
-    }
-    if !have_discrete_gpu() {
-        eprintln!("skipped: no Vulkan GPU");
-        return;
-    }
+    assert!(have_discrete_gpu(), "needs a discrete Vulkan GPU");
     let deny = scratch("oom-run-flag").join("deny");
     let d = start_with_models(
         "oom-run",
@@ -198,14 +188,9 @@ fn gpu_oom_during_full_falls_back_to_cpu_for_that_chunk_and_the_request_succeeds
 /// Fallback is not permanent: an idle degraded daemon retries the GPU every `gpu_retry_secs`.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs the base weights and a discrete Vulkan GPU"]
 fn the_cpu_fallback_is_undone_once_the_gpu_works_again() {
-    if !model_tests_enabled() {
-        return;
-    }
-    if !have_discrete_gpu() {
-        eprintln!("skipped: no Vulkan GPU");
-        return;
-    }
+    assert!(have_discrete_gpu(), "needs a discrete Vulkan GPU");
     let deny = scratch("gpu-retry-flag").join("deny");
     let d = start_with_models(
         "gpu-retry",
@@ -255,14 +240,9 @@ fn the_cpu_fallback_is_undone_once_the_gpu_works_again() {
 /// A guest with no room beside the pinned default is a 503 to retry, never a CPU fallback.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs the base and small weights and a discrete Vulkan GPU"]
 fn a_guest_with_no_gpu_room_is_refused_and_the_default_keeps_the_gpu() {
-    if !model_tests_enabled() {
-        return;
-    }
-    if !have_discrete_gpu() {
-        eprintln!("skipped: no Vulkan GPU");
-        return;
-    }
+    assert!(have_discrete_gpu(), "needs a discrete Vulkan GPU");
     let deny = scratch("guest-room-flag").join("deny");
     let d = start_with_models(
         "guest-room",
@@ -326,17 +306,12 @@ fn a_guest_with_no_gpu_room_is_refused_and_the_default_keeps_the_gpu() {
 /// A guest that loses its state mid-decode (whisper `-7`) leaves and gives its GPU memory back.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs the base and small weights and a discrete Vulkan GPU"]
 fn a_guest_out_of_memory_mid_decode_leaves_and_frees_its_gpu_memory() {
-    if !model_tests_enabled() {
-        return;
-    }
-    let Some(gpu) = hark::engine::enumerate_gpus()
+    let gpu = hark::engine::enumerate_gpus()
         .into_iter()
         .find(|g| g.discrete)
-    else {
-        eprintln!("skipped: no Vulkan GPU");
-        return;
-    };
+        .expect("needs a discrete Vulkan GPU");
     let free = || hark::engine::device_free_mib(gpu.index).expect("device memory");
     let deny = scratch("guest-kv-flag").join("deny");
     // Only the KV cache that the first beam-search decode recreates is this large; smaller ones pass.
@@ -414,10 +389,8 @@ fn a_guest_out_of_memory_mid_decode_leaves_and_frees_its_gpu_memory() {
 
 /// Statement 6(c): garbage audio is a 400 envelope and the same server then transcribes real audio.
 #[test]
+#[ignore = "needs the base weights"]
 fn undecodable_audio_returns_a_400_envelope_and_the_next_request_works() {
-    if !model_tests_enabled() {
-        return;
-    }
     let mut d = start_with_models(
         "undecodable",
         "[engine]\ndefault_model = \"base\"\nstates = 1\ndevice = \"cpu\"\npreload = false\n",
