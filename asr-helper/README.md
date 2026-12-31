@@ -15,6 +15,8 @@ Needs `cmake`, a C++ compiler, and `glslc` for the Vulkan feature. Without `--fe
 
 `cargo test` needs no model and no GPU.
 
+To install it where hark looks for it (`~/.local/lib/asr-helper/asr-helper`), run `scripts/install-asr-helper.sh` from the repository root.
+
 ## Usage
 
 ```

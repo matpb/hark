@@ -426,8 +426,11 @@ Set `RUST_LOG=debug` (a systemd drop-in, the plist's `EnvironmentVariables`, or 
 Whisper is the default. Cohere Transcribe 2 is a second engine for Linux with a GPU. It needs the separate `asr-helper` program, at `lib/asr-helper/asr-helper` under your `.local` directory or wherever `HARK_ASR_HELPER` points, and a 2.4 GB model:
 
 ```
+scripts/install-asr-helper.sh          # builds and installs asr-helper (cargo, cmake, glslc); --uninstall removes it
 hark models pull cohere-transcribe-2
 ```
+
+The installer keeps the previous helper as `asr-helper.prev` and does not touch hark or its config.
 
 A request picks it with `model=cohere-transcribe-2`. To make it answer `whisper-1` too, set it as the default and restart hark:
 
@@ -437,6 +440,13 @@ default_model = "cohere-transcribe-2"
 ```
 
 To switch back, set `default_model = "large-v3-turbo"` and restart.
+
+To check the engine against the real model with the request shapes of its client apps, run the acceptance script. It starts its own hark on port 18811, needs 6000 MiB of free GPU memory and prints one `ok` or `FAIL` line per check, never a transcript:
+
+```
+python3 scripts/cohere.py --hark target/release/hark --helper ~/.local/lib/asr-helper/asr-helper \
+  --model-dir <folder with the gguf> --models <folder with the whisper and VAD models> --audio <speech file or folder>
+```
 
 What differs from whisper:
 
