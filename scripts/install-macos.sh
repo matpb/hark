@@ -77,18 +77,40 @@ fi
 launchctl bootstrap "$DOMAIN" "$PLIST"
 echo "loaded $DOMAIN/$LABEL; log: $HOME/Library/Logs/hark.log"
 
+# Prints the agent's pid while launchd reports it running, nothing otherwise.
+agent_pid() {
+  local out
+  out="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)" || return 0
+  grep -q '^[[:space:]]*state = running$' <<<"$out" || return 0
+  sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)$/\1/p' <<<"$out" | head -n 1
+}
+
 if (( PULL_MODELS )); then
-  # `status` reads the address and key from the config and succeeds only when the daemon answers.
+  # `status` reads the address and key from the config and succeeds when any hark answers there, so the agent must also stay up.
   echo "waiting for hark to answer"
   healthy=0
+  answered=0
   last_error=""
   end=$((SECONDS + HEALTH_SECS))
   while (( SECONDS < end )); do
     # macOS has no timeout(1); perl's alarm ends a status call that gets no answer.
-    if out="$(perl -e 'alarm 5; exec @ARGV or exit 127' "$BIN_DIR/hark" status 2>&1)"; then healthy=1; break; fi
-    if [[ -n "$out" ]]; then last_error="$out"; fi
+    if out="$(perl -e 'alarm 5; exec @ARGV or exit 127' "$BIN_DIR/hark" status 2>&1)"; then
+      answered=1
+      # A restart loop shows running for a moment: the same pid must still be there 1 s later.
+      pid="$(agent_pid)"
+      if [[ -n "$pid" ]]; then
+        sleep 1
+        if [[ "$(agent_pid)" == "$pid" ]]; then healthy=1; break; fi
+      fi
+    elif [[ -n "$out" ]]; then
+      last_error="$out"
+    fi
     sleep 0.5
   done
+  if (( ! healthy && answered )); then
+    echo "hark did not become healthy within ${HEALTH_SECS} s: another program answers as hark at the configured address, and $LABEL is not running; stop it, then rerun scripts/install-macos.sh" >&2
+    exit 1
+  fi
   if (( ! healthy )); then
     echo "hark did not answer within ${HEALTH_SECS} s${last_error:+: $last_error}; see $HOME/Library/Logs/hark.log" >&2
     exit 1

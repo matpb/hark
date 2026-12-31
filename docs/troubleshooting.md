@@ -20,6 +20,12 @@ An error message that ends with a request id, such as `(request req_...)`, has i
 
 **Fix.** Correct what it names and run it again. If a slow disk makes the first load long, give it more time with `HARK_INSTALL_HEALTH_SECS=180 scripts/install.sh`. If the download failed, use `--no-models` and pull the models later.
 
+### The installer says another program answers as hark
+
+**Cause.** A hark started by hand, or a port forward to another hark, holds the address in `server.listen`. The installed hark cannot use that address, so its service does not stay running. The Linux installer rolls back.
+
+**Fix.** Stop the hark you started or the port forward, or set another `server.listen` in the [config file](configuration.md). Then run the installer again.
+
 ### The installer says `ffmpeg` is missing
 
 Install it (`apt install ffmpeg` or `dnf install ffmpeg-free`) and run the installer again.

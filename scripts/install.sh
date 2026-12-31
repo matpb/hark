@@ -97,20 +97,28 @@ new_helper=0
 if [[ -e "$BIN" ]]; then place "$BIN" "$BIN.prev" 755; had_bin=1; fi
 if [[ -e "$UNIT" ]]; then place "$UNIT" "$UNIT.prev" 644; had_unit=1; fi
 
-# Healthy means `status` of the installed binary gets an answer; it reads the address and key from the config.
-# On failure HEALTH_ERROR holds what status last said, which names the address it asked.
+# Healthy means `status` of the installed binary gets an answer and hark.service is active, so another hark on the port does not count.
+# On failure HEALTH_ERROR holds what status last said (it names the address it asked), or that only another program answered.
 wait_healthy() {
-  local end=$((SECONDS + HEALTH_SECS)) out
+  local end=$((SECONDS + HEALTH_SECS)) out answered=0
   HEALTH_ERROR=""
   while (( SECONDS < end )); do
     if out="$(timeout 5 "$BIN" status --config "$CONFIG" 2>&1)"; then
-      HEALTH="$(grep -m1 '^status:' <<<"$out" || true)"
-      return 0
+      # Type=notify: a hark that cannot bind never becomes active.
+      if [[ "$(systemctl --user is-active hark.service || true)" == active ]]; then
+        HEALTH="$(grep -m1 '^status:' <<<"$out" || true)"
+        return 0
+      fi
+      answered=1
+    elif [[ -n "$out" ]]; then
+      HEALTH_ERROR="$out"
     fi
-    if [[ -n "$out" ]]; then HEALTH_ERROR="$out"; fi
-    if [[ "$(systemctl --user is-active hark.service || true)" == failed ]]; then return 1; fi
+    if [[ "$(systemctl --user is-active hark.service || true)" == failed ]]; then break; fi
     sleep 0.5
   done
+  if (( answered )); then
+    HEALTH_ERROR="another program answers as hark at the configured address, and hark.service is not running; stop it, then rerun scripts/install.sh"
+  fi
   return 1
 }
 

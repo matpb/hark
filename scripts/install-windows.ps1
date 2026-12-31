@@ -22,7 +22,12 @@ $exe = Join-Path $binDir "hark.exe"
 $existing = Get-ScheduledTask -TaskName "hark" -ErrorAction SilentlyContinue
 if ($existing) {
     Stop-ScheduledTask -TaskName "hark" -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
+    # A running exe cannot be overwritten.
+    $end = (Get-Date).AddSeconds(15)
+    while (Get-Process -Name hark -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
+        if ((Get-Date) -ge $end) { throw "$exe is still running after 15 s; stop it, then rerun scripts\install-windows.ps1" }
+        Start-Sleep -Milliseconds 200
+    }
 }
 Copy-Item -Force $Binary $exe
 Write-Host "binary: $exe"
@@ -63,10 +68,13 @@ Write-Host "scheduled task hark registered and started for $user"
 Write-Host "logs: $log"
 
 if (-not $NoModels) {
-    # "hark status" reads the address and key from the config and succeeds only when the daemon answers; one call is cut off after 5 s.
+    # "hark status" reads the address and key from the config and succeeds when any hark answers there, so the task must also stay Running; one call is cut off after 5 s.
     Write-Host "waiting for hark to answer"
     $healthy = $false
+    $answered = $false
     $lastError = ""
+    # A hark whose port is taken can take 2 s to exit, and the task shows Running until then.
+    Start-Sleep -Seconds 2
     $end = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $end) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -78,13 +86,23 @@ if (-not $NoModels) {
         $psi.RedirectStandardError = $true
         $status = [System.Diagnostics.Process]::Start($psi)
         if ($status.WaitForExit(5000)) {
-            if ($status.ExitCode -eq 0) { $healthy = $true; break }
-            $text = $status.StandardError.ReadToEnd().Trim()
-            if ($text) { $lastError = ": $text" }
+            if ($status.ExitCode -eq 0) {
+                $answered = $true
+                if ((Get-ScheduledTask -TaskName "hark").State -eq "Running") {
+                    Start-Sleep -Seconds 1
+                    if ((Get-ScheduledTask -TaskName "hark").State -eq "Running") { $healthy = $true; break }
+                }
+            } else {
+                $text = $status.StandardError.ReadToEnd().Trim()
+                if ($text) { $lastError = ": $text" }
+            }
         } else {
             $status.Kill()
         }
         Start-Sleep -Milliseconds 500
+    }
+    if (-not $healthy -and $answered) {
+        throw "hark did not become healthy within 60 s: another program answers as hark at the configured address, and the scheduled task hark is not running; stop it, then rerun scripts\install-windows.ps1"
     }
     if (-not $healthy) { throw "hark did not answer within 60 s$lastError; see $log" }
     Write-Host "downloading the default and VAD models (large-v3-turbo is about 1.6 GB)"

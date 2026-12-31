@@ -12,7 +12,17 @@ cat > "$STUBS/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$SANDBOX/systemctl.log"
 case "$*" in
-  *is-active*) echo active ;;
+  *is-active*)
+    # A marker file holds the state reported while the new binary is installed; the old one is always active.
+    state=active
+    if [[ -e "$SANDBOX/state_for_new" && "$(cat "$HOME/.local/bin/hark")" == *"# new"* ]]; then state="$(cat "$SANDBOX/state_for_new")"; fi
+    if [[ -e "$SANDBOX/state_for_all" ]]; then state="$(cat "$SANDBOX/state_for_all")"; fi
+    if [[ -e "$SANDBOX/active_on_third_ask" ]]; then
+      echo . >> "$SANDBOX/state_asked"
+      [[ "$(grep -c . "$SANDBOX/state_asked")" -lt 3 ]] && state=activating
+    fi
+    echo "$state"
+    [[ "$state" == active ]] || exit 3 ;;
   "--user restart hark.service")
     # Type=notify: restart exits 1 when the new binary dies before READY.
     [[ -e "$SANDBOX/restart_fails" && "$(cat "$HOME/.local/bin/hark")" == *"# new"* ]] && exit 1 ;;
@@ -155,6 +165,38 @@ grep -q "did not become healthy" "$SANDBOX/out.log" || fail "no health failure m
 grep -q "previous version is running again" "$SANDBOX/out.log" || fail "rollback did not come back healthy"
 grep -q "could not reach hark at http://127.0.0.1:18899" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "the failure does not name the address hark gave"; }
 ! grep -q "8797" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "a message names the default port although the config has another"; }
+
+conflict() { echo "another program answers as hark at the configured address, and hark.service is not running; stop it, then rerun scripts/install.sh"; }
+
+# failed ends the wait at once; activating is a restart loop that lasts until the deadline.
+for state in failed activating; do
+  echo "== status answers but hark.service is $state: rolled back with the reason"
+  new_sandbox "conflict-$state"
+  new_binary 0
+  echo "$state" > "$SANDBOX/state_for_new"
+  if run_install; then cat "$SANDBOX/out.log"; fail "$state: install succeeded although hark.service never became active"; fi
+  grep -qxF "hark did not become healthy within 2 s: $(conflict)" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "$state: no message about the other program"; }
+  grep -q "# old" "$HOME/.local/bin/hark" || fail "$state: binary not restored"
+  grep -q "old unit" "$HOME/.config/systemd/user/hark.service" || fail "$state: unit not restored"
+  grep -q "previous version is running again" "$SANDBOX/out.log" || fail "$state: the old version did not come back"
+  [[ ! -e "$SANDBOX/pull.log" ]] || fail "$state: models pulled although hark.service never became active"
+done
+
+echo "== a rollback is not healthy either while only another program answers"
+new_sandbox conflict-both
+new_binary 0
+echo failed > "$SANDBOX/state_for_all"
+if run_install; then fail "install succeeded although hark.service never became active"; fi
+grep -q "previous version did not become healthy either" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "the rollback did not report an inactive service"; }
+! grep -q "previous version is running again" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "the rollback claimed success with an inactive service"; }
+
+echo "== the health wait keeps asking until hark.service is active"
+new_sandbox lateactive
+new_binary 0
+touch "$SANDBOX/active_on_third_ask"
+HEALTH_SECS=20 run_install || { cat "$SANDBOX/out.log"; fail "a service that became active later was not accepted"; }
+grep -q "# new" "$HOME/.local/bin/hark" || fail "new binary not kept once the service was active"
+[[ "$(grep -c "^status " "$SANDBOX/new.log")" -ge 2 ]] || { cat "$SANDBOX/new.log"; fail "accepted before the service was active"; }
 
 echo "== a restart that fails because the new binary exits before READY is rolled back"
 new_sandbox restart
@@ -399,9 +441,26 @@ cat > "$STUBS/uname" <<'STUB'
 [[ "${1:-}" == "-s" ]] && { echo Darwin; exit 0; }
 exec /usr/bin/uname "$@"
 STUB
+# The agent is loaded between bootstrap and bootout; marker files make it stopped, short lived or restarting.
 cat > "$STUBS/launchctl" <<'STUB'
 #!/usr/bin/env bash
-case "$1" in print) exit 1 ;; *) exit 0 ;; esac
+case "$1" in
+  bootstrap) : > "$SANDBOX/loaded" ;;
+  bootout) rm -f "$SANDBOX/loaded" ;;
+  print)
+    [[ -e "$SANDBOX/loaded" ]] || exit 113
+    echo . >> "$SANDBOX/printed"
+    asked="$(grep -c . "$SANDBOX/printed")"
+    state=running
+    pid=4242
+    [[ -e "$SANDBOX/agent_down" ]] && state="not running"
+    [[ -e "$SANDBOX/agent_dies" && "$asked" -gt 1 ]] && state="not running"
+    [[ -e "$SANDBOX/agent_restarts" ]] && pid=$((4242 + asked))
+    printf '%s = {\n\tstate = %s\n' "$2" "$state"
+    [[ "$state" != running ]] || printf '\tpid = %s\n' "$pid"
+    printf '\tresource coalition = {\n\t\tstate = active\n\t}\n}\n' ;;
+esac
+exit 0
 STUB
 cat > "$STUBS/xattr" <<'STUB'
 #!/usr/bin/env bash
@@ -456,6 +515,18 @@ if run_mac_pull; then fail "macOS: succeeded although hark never answered"; fi
 grep -q "did not answer within 2 s.*could not reach hark at http://127.0.0.1:18899" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: no message with the address hark gave"; }
 ! grep -q "8797" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: a message names a fixed port"; }
 [[ ! -e "$SANDBOX/pull.log" ]] || fail "macOS: pulled although hark never answered"
+
+mac_conflict() { echo "hark did not become healthy within 2 s: another program answers as hark at the configured address, and com.matpb.hark is not running; stop it, then rerun scripts/install-macos.sh"; }
+
+for agent in agent_down agent_dies agent_restarts; do
+  echo "== install-macos.sh fails when status answers but the agent does not stay up ($agent)"
+  new_sandbox "mac-$agent"
+  new_binary 0
+  touch "$SANDBOX/$agent"
+  if run_mac_pull; then cat "$SANDBOX/out.log"; fail "macOS $agent: install succeeded"; fi
+  grep -qxF "$(mac_conflict)" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS $agent: no message about the other program"; }
+  [[ ! -e "$SANDBOX/pull.log" ]] || fail "macOS $agent: models pulled"
+done
 
 echo "== install-macos.sh cuts off a status call that hangs"
 new_sandbox machang
