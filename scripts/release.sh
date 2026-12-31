@@ -81,6 +81,8 @@ if [[ -z "$KP" && -n "${HARK_RELEASE_ENV_FILE:-}" ]]; then
   KP="${KP%\"}"; KP="${KP#\"}"; KP="${KP%\'}"; KP="${KP#\'}"
 fi
 [[ -n "$KP" ]] || die "set HARK_RELEASE_KEYCHAIN_PASSWORD or HARK_RELEASE_ENV_FILE (a dotenv with KEYCHAIN_PASSWORD=)"
+# The gates read build outputs under target/, whatever folder the user's cargo configuration sets.
+export CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target
 # Set by the functions of release-helper.sh.
 helper_linux_out="" helper_macos_out="" helper_windows_out="" helper_license_hits=""
 source "$root/scripts/release-helper.sh"
