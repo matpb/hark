@@ -529,17 +529,21 @@ class Trial:
             self.say(False, "d corrections", "the first transcript gave no word of 4 letters or more to correct")
             return
         clip = self.clip(30)
-        for fmt, fields in (("json", JSON_CLIENT), ("verbose_json words", MIDMEETING),
-                            ("srt", {**JSON_CLIENT, "response_format": "srt"}), ("vtt", {**JSON_CLIENT, "response_format": "vtt"})):
-            r = self.post(clip, fields)
-            text = ""
-            if r.status == 200:
-                text = " ".join(w["word"] for w in r.body["words"]) if fmt == "verbose_json words" else text_of(r)
+        fmts = ["json", "text", "srt", "vtt", "verbose_json text", "verbose_json segments", "verbose_json words"]
+        if self.diarize:
+            fmts += ["diarized_json text", "diarized_json segments"]
+        for fmt in fmts:
+            name, _, part = fmt.partition(" ")
+            r = self.post(clip, MIDMEETING if name == "verbose_json" else {**JSON_CLIENT, "response_format": name})
+            text = text_of(r)
+            if r.status == 200 and part in ("segments", "words"):
+                text = " ".join(x["word" if part == "words" else "text"] for x in r.body[part])
             self.say(answered(r) and corrected(text, self.word), f"d corrections {fmt}", self.counts(r, text))
-        view, r = self.server.job(clip, JSON_CLIENT, "?response_format=json")
-        text = text_of(r) if r else ""
-        self.say(corrected(text, self.word), "d corrections job result",
-                 f"job {view['status']}, " + (self.counts(r, text) if r else "no result"))
+        for name in ("json", "text", "srt", "vtt", "verbose_json"):
+            view, r = self.server.job(clip, JSON_CLIENT, f"?response_format={name}")
+            text = text_of(r) if r else ""
+            self.say(corrected(text, self.word), f"d corrections job {name}",
+                     f"job {view['status']}, " + (self.counts(r, text) if r else "no result"))
 
     def counts(self, reply, text):
         return (f"status {reply.status}, corrected word {text.count(REPLACEMENT)} times, "
