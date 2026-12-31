@@ -1,0 +1,20 @@
+[package]
+name = "asr-helper"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+vulkan = ["transcribe-cpp/vulkan"]
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+transcribe-cpp = { git = "https://github.com/handy-computer/transcribe.cpp", rev = "fcdf11ce393741db1bf7a84c9d3b6d74c6684866", default-features = false }
+
+[[test]]
+name = "process"
+harness = false
+
+[workspace]

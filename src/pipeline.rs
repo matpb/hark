@@ -56,6 +56,8 @@ pub struct Transcription {
     pub repetitions: Vec<RepetitionReport>,
     /// Seconds the request's chunks spent queued, summed.
     pub queue_wait_secs: f64,
+    /// Catalog id of the model that answered, when the engine knows it.
+    pub model: Option<&'static str>,
 }
 
 impl Transcription {
@@ -952,6 +954,239 @@ fn surviving_words(words: &[Word], text_words: &[&str], dropped: &[bool]) -> Vec
         }
     }
     out
+}
+
+/// A silence this long between two words ends a sentence segment.
+const SENTENCE_GAP_SECS: f64 = 1.0;
+/// Longest sentence segment.
+const SENTENCE_MAX_SECS: f64 = 30.0;
+/// The most silence a segment takes in before its first word.
+const SENTENCE_LEAD_SECS: f64 = 1.0;
+/// Absorbs float error when word times are compared with the limits above.
+const TIME_EPS: f64 = 1e-6;
+
+/// True when `token` ends in sentence punctuation, closing quotes and brackets aside.
+fn ends_sentence(token: &str) -> bool {
+    token
+        .trim_end_matches(['"', '\'', '\u{201d}', '\u{2019}', '\u{bb}', ')', ']', '}'])
+        .ends_with(['.', '?', '!', '\u{2026}'])
+}
+
+/// A token that is only an opening quote or bracket.
+fn is_opening(token: &str) -> bool {
+    token.chars().all(|c| {
+        matches!(
+            c,
+            '\u{ab}'
+                | '('
+                | '['
+                | '{'
+                | '\u{201c}'
+                | '\u{2018}'
+                | '\u{201e}'
+                | '\u{bf}'
+                | '\u{a1}'
+                | '\u{300c}'
+                | '\u{300e}'
+        )
+    })
+}
+
+/// A token that is only punctuation closing what stands before it.
+fn is_trailing(token: &str) -> bool {
+    token.chars().all(|c| {
+        matches!(
+            c,
+            '.' | '?'
+                | '!'
+                | '\u{2026}'
+                | ':'
+                | ';'
+                | ','
+                | '%'
+                | '\u{bb}'
+                | '\u{201d}'
+                | '\u{2019}'
+                | ')'
+                | ']'
+                | '}'
+                | '\u{300d}'
+                | '\u{300f}'
+        )
+    })
+}
+
+fn push_token(segment: &mut Segment, token: &str) {
+    segment.text.push(' ');
+    segment.text.push_str(token);
+}
+
+/// The times of each token: the next word it equals, or `None`. `None` overall when a word is
+/// left without its token.
+fn token_times(tokens: &[&str], words: &[Word]) -> Option<Vec<Option<(f64, f64)>>> {
+    let mut next = 0;
+    let times = tokens
+        .iter()
+        .map(|token| {
+            let word = words.get(next).filter(|w| w.word.trim() == *token)?;
+            next += 1;
+            Some((word.start, word.end.max(word.start)))
+        })
+        .collect();
+    (next == words.len()).then_some(times)
+}
+
+/// Builds sentence segments piece by piece, carrying the last word's end across them.
+#[derive(Default)]
+struct Sentences<'a> {
+    out: Vec<Segment>,
+    prev_end: Option<f64>,
+    tokens: Vec<&'a str>,
+    /// Opening marks without a time, held for the segment of the next timed word.
+    opening: Vec<&'a str>,
+    words: Vec<Word>,
+    start: Option<f64>,
+    end: f64,
+    /// `seek_cs` of the piece being read.
+    seek_cs: i64,
+}
+
+impl<'a> Sentences<'a> {
+    fn start_at(&self, first_word: f64) -> f64 {
+        self.prev_end.map_or(first_word, |end| {
+            end.max(first_word - SENTENCE_LEAD_SECS).min(first_word)
+        })
+    }
+
+    fn word(&mut self, token: &str, start: f64, end: f64) {
+        let word = strip_punct(token);
+        if !word.is_empty() {
+            self.words.push(Word {
+                word: word.to_string(),
+                start,
+                end,
+            });
+        }
+    }
+
+    fn timed(&mut self, token: &'a str, start: f64, end: f64) {
+        let full = self.start.is_some_and(|from| {
+            start - self.end >= SENTENCE_GAP_SECS - TIME_EPS
+                || end - from > SENTENCE_MAX_SECS + TIME_EPS
+        });
+        if full {
+            self.close();
+        }
+        if self.start.is_none() {
+            self.start = Some(self.start_at(start));
+        }
+        self.end = end;
+        self.prev_end = Some(end);
+        self.tokens.append(&mut self.opening);
+        self.tokens.push(token);
+        self.word(token, start, end);
+    }
+
+    /// Ends the open segment; without a timed token there is none and the text stays open.
+    fn close(&mut self) {
+        let Some(start) = self.start.take() else {
+            return;
+        };
+        let words = std::mem::take(&mut self.words);
+        self.out.push(Segment {
+            id: 0,
+            seek_cs: self.seek_cs,
+            start,
+            end: self.end,
+            text: format!(" {}", std::mem::take(&mut self.tokens).join(" ")),
+            tokens: Vec::new(),
+            avg_logprob: 0.0,
+            no_speech_prob: 0.0,
+            words,
+        });
+    }
+
+    fn piece(&mut self, piece: &'a Segment, spread: &mut usize) {
+        let tokens: Vec<&str> = piece.text.split_whitespace().collect();
+        if tokens.is_empty() {
+            return;
+        }
+        self.seek_cs = piece.seek_cs;
+        let times = if piece.words.is_empty() {
+            *spread += tokens.len();
+            let step = (piece.end - piece.start).max(0.0) / tokens.len() as f64;
+            let at = |i: usize| piece.start + i as f64 * step;
+            Some(
+                (0..tokens.len())
+                    .map(|i| Some((at(i), at(i + 1))))
+                    .collect(),
+            )
+        } else {
+            token_times(&tokens, &piece.words)
+        };
+        let first = self.out.len();
+        match times {
+            Some(times) => {
+                for (token, time) in tokens.into_iter().zip(times) {
+                    if time.is_none() && is_opening(token) {
+                        self.opening.push(token);
+                        continue;
+                    }
+                    // Closing punctuation never starts a segment.
+                    if self.start.is_none()
+                        && self.tokens.is_empty()
+                        && self.opening.is_empty()
+                        && is_trailing(token)
+                        && let Some(last) = self.out[first..].last_mut()
+                    {
+                        push_token(last, token);
+                        continue;
+                    }
+                    match time {
+                        Some((start, end)) => self.timed(token, start, end),
+                        None => {
+                            self.tokens.append(&mut self.opening);
+                            self.tokens.push(token);
+                        }
+                    }
+                    if ends_sentence(token) {
+                        self.close();
+                    }
+                }
+                self.close();
+                // Text after the last word has no time of its own: it stays with that word.
+                self.tokens.append(&mut self.opening);
+                if let Some(last) = self.out[first..].last_mut() {
+                    for token in self.tokens.drain(..) {
+                        push_token(last, token);
+                    }
+                }
+            }
+            // A word without its token: one segment, keeping every word the engine timed.
+            None => {
+                let start = piece.words[0].start;
+                self.start = Some(self.start_at(start));
+                for w in &piece.words {
+                    self.end = w.end.max(w.start);
+                    self.word(w.word.trim(), w.start, self.end);
+                }
+                self.prev_end = Some(self.end);
+                self.tokens = tokens;
+                self.close();
+            }
+        }
+    }
+}
+
+/// Cuts decoded pieces (absolute times, words as the engine reported them) into sentence-sized
+/// segments. Returns them with the number of tokens spread evenly over pieces that had no words.
+pub fn sentence_segments(pieces: &[Segment]) -> (Vec<Segment>, usize) {
+    let mut builder = Sentences::default();
+    let mut spread = 0;
+    for piece in pieces {
+        builder.piece(piece, &mut spread);
+    }
+    (builder.out, spread)
 }
 
 /// Orders words, runs the guard over the whole transcript and renumbers segment ids.
@@ -2921,5 +3156,285 @@ mod tests {
         let mut segments = before.clone();
         correct_segments(&mut segments, &[]);
         assert_eq!(segments, before);
+    }
+
+    /// A helper piece: text and (word, start, end) as reported.
+    fn piece(start: f64, end: f64, text: &str, words: &[(&str, f64, f64)]) -> Segment {
+        Segment {
+            seek_cs: 7,
+            words: words
+                .iter()
+                .map(|&(w, start, end)| Word {
+                    word: w.into(),
+                    start,
+                    end,
+                })
+                .collect(),
+            ..seg(start, end, text)
+        }
+    }
+
+    fn cuts(segments: &[Segment]) -> Vec<(f64, f64, &str)> {
+        segments
+            .iter()
+            .map(|s| (s.start, s.end, s.text.as_str()))
+            .collect()
+    }
+
+    fn spoken(segments: &[Segment]) -> Vec<&str> {
+        segments
+            .iter()
+            .flat_map(|s| s.words.iter().map(|w| w.word.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn sentences_from_tokens_equal_to_words() {
+        let p = piece(
+            0.0,
+            5.0,
+            " Yeah, we did it. Then what?",
+            &[
+                ("Yeah,", 0.5, 0.8),
+                ("we", 0.9, 1.0),
+                ("did", 1.0, 1.2),
+                ("it.", 1.2, 1.5),
+                ("Then", 1.8, 2.0),
+                ("what?", 2.0, 2.4),
+            ],
+        );
+        let input = p.clone();
+        let (out, spread) = sentence_segments(std::slice::from_ref(&p));
+        assert_eq!(p, input);
+        assert_eq!(spread, 0);
+        assert_eq!(
+            cuts(&out),
+            [(0.5, 1.5, " Yeah, we did it."), (1.5, 2.4, " Then what?")]
+        );
+        assert_eq!(spoken(&out), ["Yeah", "we", "did", "it", "Then", "what"]);
+        assert_eq!((out[0].words[0].start, out[0].words[0].end), (0.5, 0.8));
+        for s in &out {
+            assert_eq!((s.seek_cs, s.avg_logprob, s.no_speech_prob), (7, 0.0, 0.0));
+            assert!(s.tokens.is_empty());
+        }
+    }
+
+    #[test]
+    fn sentences_end_at_punctuation_behind_closers_and_at_one_second_gaps() {
+        let p = piece(
+            0.0,
+            9.0,
+            "said.\" (why?) so\u{2026}\u{201d} go! on",
+            &[
+                ("said.\"", 0.0, 0.2),
+                ("(why?)", 0.2, 0.4),
+                ("so\u{2026}\u{201d}", 0.4, 0.6),
+                ("go!", 0.6, 0.8),
+                ("on", 0.8, 1.0),
+            ],
+        );
+        let (out, _) = sentence_segments(&[p]);
+        let texts: Vec<&str> = out.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [" said.\"", " (why?)", " so\u{2026}\u{201d}", " go!", " on"]
+        );
+
+        let p = piece(
+            0.0,
+            9.0,
+            "one two three four",
+            &[
+                ("one", 0.0, 0.5),
+                ("two", 1.5, 2.0),
+                ("three", 2.9, 3.0),
+                ("four", 6.0, 6.5),
+            ],
+        );
+        let (out, _) = sentence_segments(&[p]);
+        assert_eq!(
+            cuts(&out),
+            [
+                (0.0, 0.5, " one"),
+                (0.5, 3.0, " two three"),
+                (5.0, 6.5, " four")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_standalone_symbol_is_text_only() {
+        let p = piece(
+            0.0,
+            3.0,
+            "- cats & dogs run. \u{266a}",
+            &[("cats", 0.2, 0.5), ("dogs", 0.9, 1.1), ("run.", 1.1, 1.4)],
+        );
+        let (out, _) = sentence_segments(&[p]);
+        assert_eq!(cuts(&out), [(0.2, 1.4, " - cats & dogs run. \u{266a}")]);
+        assert_eq!(spoken(&out), ["cats", "dogs", "run"]);
+        // A symbol the engine timed as a word takes its time and makes no word.
+        let p = piece(
+            0.0,
+            3.0,
+            "a & b",
+            &[("a", 0.0, 0.2), ("&", 0.3, 0.4), ("b", 0.5, 0.7)],
+        );
+        let (out, _) = sentence_segments(&[p]);
+        assert_eq!(cuts(&out), [(0.0, 0.7, " a & b")]);
+        assert_eq!(spoken(&out), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_word_without_its_token_keeps_the_piece_whole() {
+        let p = piece(0.0, 3.0, "a. b.", &[("a.", 0.2, 0.4), ("zzz,", 0.5, 0.7)]);
+        let (out, spread) = sentence_segments(&[p]);
+        assert_eq!(spread, 0);
+        assert_eq!(cuts(&out), [(0.2, 0.7, " a. b.")]);
+        assert_eq!(spoken(&out), ["a", "zzz"]);
+    }
+
+    #[test]
+    fn a_late_first_word_starts_the_first_segment_and_later_ones_lead_by_a_second() {
+        let (out, _) = sentence_segments(&[
+            piece(0.0, 35.0, "Late.", &[("Late.", 8.0, 8.4)]),
+            piece(35.0, 70.0, "Later.", &[("Later.", 40.0, 40.5)]),
+        ]);
+        assert_eq!(cuts(&out), [(8.0, 8.4, " Late."), (39.0, 40.5, " Later.")]);
+    }
+
+    #[test]
+    fn pieces_are_never_merged() {
+        let (out, _) = sentence_segments(&[
+            piece(0.0, 1.0, "no stop", &[("no", 0.0, 0.3), ("stop", 0.3, 0.6)]),
+            piece(1.0, 2.0, "more", &[("more", 1.0, 1.4)]),
+        ]);
+        assert_eq!(cuts(&out), [(0.0, 0.6, " no stop"), (0.6, 1.4, " more")]);
+    }
+
+    /// `n` words of `secs` each, back to back from `from`.
+    fn run_on(n: usize, from: f64, secs: f64) -> Segment {
+        let names: Vec<String> = (0..n).map(|i| format!("w{i}")).collect();
+        let words: Vec<(&str, f64, f64)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let start = from + i as f64 * secs;
+                (w.as_str(), start, start + secs)
+            })
+            .collect();
+        piece(0.0, from + n as f64 * secs, &names.join(" "), &words)
+    }
+
+    #[test]
+    fn a_forty_second_run_on_is_cut_before_thirty_seconds() {
+        let (out, _) = sentence_segments(&[run_on(80, 0.0, 0.5)]);
+        let shape: Vec<(f64, f64, usize)> = out
+            .iter()
+            .map(|s| (s.start, s.end, s.words.len()))
+            .collect();
+        assert_eq!(shape, [(0.0, 30.0, 60), (30.0, 40.0, 20)]);
+        // The lead-in silence counts toward the 30 s.
+        let (out, _) = sentence_segments(&[
+            piece(0.0, 1.0, "a.", &[("a.", 0.0, 0.5)]),
+            run_on(35, 5.0, 1.0),
+        ]);
+        let shape: Vec<(f64, f64, usize)> = out
+            .iter()
+            .map(|s| (s.start, s.end, s.words.len()))
+            .collect();
+        assert_eq!(shape, [(0.0, 0.5, 1), (4.0, 34.0, 29), (34.0, 40.0, 6)]);
+        let (out, _) = sentence_segments(&[run_on(200_000, 0.0, 0.25)]);
+        assert_eq!(out.len(), 1667);
+        assert_eq!(spoken(&out).len(), 200_000);
+    }
+
+    #[test]
+    fn a_piece_without_words_spreads_its_tokens_evenly() {
+        let (out, spread) = sentence_segments(&[
+            piece(10.0, 14.0, " alpha beta. gamma, delta", &[]),
+            piece(14.0, 15.0, "  ", &[]),
+        ]);
+        assert_eq!(spread, 4);
+        assert_eq!(
+            cuts(&out),
+            [(10.0, 12.0, " alpha beta."), (12.0, 14.0, " gamma, delta")]
+        );
+        assert_eq!(spoken(&out), ["alpha", "beta", "gamma", "delta"]);
+        assert_eq!((out[1].words[1].start, out[1].words[1].end), (13.0, 14.0));
+        assert_eq!(sentence_segments(&[]), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn untimed_punctuation_ends_a_sentence_and_never_starts_the_next() {
+        let words = [
+            ("Vraiment", 0.2, 0.8),
+            ("Oui", 1.0, 1.3),
+            ("Bien", 1.6, 1.9),
+        ];
+        let p = piece(0.0, 3.0, "Vraiment ? \u{ab} Oui \u{bb}. Bien", &words);
+        let (out, _) = sentence_segments(&[p]);
+        assert_eq!(
+            cuts(&out),
+            [
+                (0.2, 0.8, " Vraiment ?"),
+                (0.8, 1.3, " \u{ab} Oui \u{bb}."),
+                (1.3, 1.9, " Bien")
+            ]
+        );
+        assert_eq!(spoken(&out), ["Vraiment", "Oui", "Bien"]);
+        // A closing quote after the full stop, and a second mark, stay with the closed segment.
+        let p = piece(
+            0.0,
+            3.0,
+            "\u{ab} Oui. \u{bb} ! 50 % : \u{ab} Bien /",
+            &[("Oui.", 0.2, 0.8), ("50", 1.0, 1.3), ("Bien", 3.0, 3.4)],
+        );
+        let (out, _) = sentence_segments(&[p]);
+        assert_eq!(
+            cuts(&out),
+            [
+                (0.2, 0.8, " \u{ab} Oui. \u{bb} !"),
+                (0.8, 1.3, " 50 % :"),
+                (2.0, 3.4, " \u{ab} Bien /")
+            ]
+        );
+    }
+
+    /// A dictation client keeps all but the last segment and resends the audio from its start.
+    #[test]
+    fn resending_from_the_last_segment_loses_and_doubles_no_word() {
+        let said = [
+            ("One.", 0.4, 0.9),
+            ("Two", 0.9, 1.3),
+            ("three.", 1.3, 1.8),
+            ("Four", 4.0, 4.4),
+            ("five.", 4.4, 5.0),
+            ("Six", 5.2, 5.6),
+            ("seven", 5.6, 6.0),
+        ];
+        let all = piece(0.0, 6.5, "One. Two three. Four five. Six seven", &said);
+        for heard in [2, 3, 5, 7] {
+            let text: Vec<&str> = said[..heard].iter().map(|w| w.0).collect();
+            let first = piece(0.0, 6.5, &text.join(" "), &said[..heard]);
+            let (out, _) = sentence_segments(&[first]);
+            let (last, kept) = out.split_last().unwrap();
+            let from = last.start;
+            let rest: Vec<(&str, f64, f64)> = said
+                .iter()
+                .filter(|w| w.2 > from)
+                .map(|&(w, s, e)| {
+                    assert!(s >= from, "{w} is cut in half at {from}");
+                    (w, s - from, e - from)
+                })
+                .collect();
+            let text: Vec<&str> = rest.iter().map(|w| w.0).collect();
+            let second = piece(0.0, 6.5 - from, &text.join(" "), &rest);
+            let (again, _) = sentence_segments(&[second]);
+            let mut words = spoken(kept);
+            words.extend(spoken(&again));
+            let (whole, _) = sentence_segments(std::slice::from_ref(&all));
+            assert_eq!(words, spoken(&whole), "after {heard} words");
+        }
     }
 }

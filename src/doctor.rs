@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Config, Device, default_config_path, expand_tilde};
 use crate::engine::{DevicePick, GpuInfo, enumerate_gpus, pick_device};
-use crate::models::{CATALOG, CatalogEntry, Registry};
+use crate::models::{CATALOG, CatalogEntry, Family, Registry};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -391,8 +391,29 @@ fn check_model_file(what: &str, entry: &CatalogEntry, path: &Path) -> Verdict {
     }
 }
 
+/// A Cohere default model needs the helper program; the model file has its own check.
+pub fn asr_helper_verdict(path: &Path) -> Verdict {
+    if path.is_file() {
+        Verdict::Ok(format!("{} is present", path.display()))
+    } else {
+        Verdict::Fail(format!(
+            "asr helper not found at {}; install it there or set HARK_ASR_HELPER",
+            path.display()
+        ))
+    }
+}
+
 fn check_models(cfg: &Config, registry: &Registry, all: bool) -> Vec<(String, Verdict)> {
     let mut out = Vec::new();
+    if registry
+        .resolve(&cfg.engine.default_model)
+        .is_ok_and(|e| e.family == Family::Cohere)
+    {
+        out.push((
+            "asr helper".into(),
+            asr_helper_verdict(&crate::asr_helper::helper_path()),
+        ));
+    }
     match registry.resolve(&cfg.engine.default_model) {
         Err(e) => out.push((
             "default model".into(),
@@ -683,6 +704,32 @@ pub fn run_doctor(config: Option<PathBuf>, all: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cohere_default_needs_the_helper_and_the_model_file() {
+        let missing = Path::new("/nonexistent/asr-helper");
+        assert!(matches!(
+            asr_helper_verdict(missing),
+            Verdict::Fail(m) if m == "asr helper not found at /nonexistent/asr-helper; \
+                install it there or set HARK_ASR_HELPER"
+        ));
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(matches!(asr_helper_verdict(&here), Verdict::Ok(_)));
+
+        let registry = Registry::new(Vec::new(), Default::default());
+        let mut cfg = Config::default();
+        cfg.engine.default_model = "cohere-transcribe-2".into();
+        let rows = check_models(&cfg, &registry, false);
+        assert!(rows.iter().any(|(name, _)| name == "asr helper"));
+        assert!(rows.iter().any(|(_, v)| matches!(
+            v,
+            Verdict::Fail(m) if m.contains("cohere-transcribe-2")
+        )));
+        cfg.engine.default_model = "large-v3-turbo".into();
+        let rows = check_models(&cfg, &registry, false);
+        assert!(!rows.iter().any(|(name, _)| name == "asr helper"));
+    }
 
     fn gpu(index: i32, name: &str, discrete: bool) -> GpuInfo {
         GpuInfo {

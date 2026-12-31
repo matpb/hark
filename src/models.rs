@@ -11,6 +11,29 @@ pub enum ModelKind {
     Diarization,
 }
 
+/// Which engine runs a model; VAD and diarization entries count as `Whisper`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Whisper,
+    Cohere,
+}
+
+/// The whisper model that answers an alias request Cohere cannot.
+pub const FALLBACK_MODEL: &str = "large-v3-turbo";
+
+/// The languages Cohere Transcribe 2 takes here; zh and ja are left to whisper.
+const COHERE_LANGUAGES: [&str; 12] = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "ko", "vi", "ar",
+];
+
+/// True when `entry` can transcribe the language `code`.
+pub fn supports_language(entry: &CatalogEntry, code: &str) -> bool {
+    match entry.family {
+        Family::Cohere => COHERE_LANGUAGES.contains(&code),
+        Family::Whisper => crate::engine::is_valid_language(code),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct CatalogEntry {
     pub id: &'static str,
@@ -19,6 +42,7 @@ pub struct CatalogEntry {
     /// Exact file size in bytes, from the Hugging Face LFS metadata.
     pub size: u64,
     pub kind: ModelKind,
+    pub family: Family,
     /// Full download URL when the file does not live under the kind's default base.
     pub url: Option<&'static str>,
 }
@@ -47,6 +71,7 @@ const fn tr(id: &'static str, file: &'static str, sha256: &'static str, size: u6
         sha256,
         size,
         kind: ModelKind::Transcription,
+        family: Family::Whisper,
         url: None,
     }
 }
@@ -226,12 +251,26 @@ pub static CATALOG: &[CatalogEntry] = &[
         "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
         874188075,
     ),
+    // The asr helper is Linux only: elsewhere this entry does not exist.
+    #[cfg(target_os = "linux")]
+    CatalogEntry {
+        id: "cohere-transcribe-2",
+        file: "cohere-transcribe-2.0-Q8_0.gguf",
+        sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
+        size: 2_352_361_856,
+        kind: ModelKind::Transcription,
+        family: Family::Cohere,
+        url: Some(
+            "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/main/cohere-transcribe-2.0-Q8_0.gguf",
+        ),
+    },
     CatalogEntry {
         id: "silero-v5.1.2",
         file: "ggml-silero-v5.1.2.bin",
         sha256: "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
         size: 885_098,
         kind: ModelKind::Vad,
+        family: Family::Whisper,
         url: None,
     },
     CatalogEntry {
@@ -240,6 +279,7 @@ pub static CATALOG: &[CatalogEntry] = &[
         sha256: "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1",
         size: 107_012_128,
         kind: ModelKind::Diarization,
+        family: Family::Whisper,
         url: Some(
             "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/main/Nemotron-3-Diarization.q8_0.gguf",
         ),
@@ -250,6 +290,7 @@ pub static CATALOG: &[CatalogEntry] = &[
         sha256: "d51abcf31717ef28162f26acb9d44dd4127c3d44c9b8624f699f3425daca8e77",
         size: 101_405_493,
         kind: ModelKind::Diarization,
+        family: Family::Whisper,
         url: Some(
             "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/nemo_en_titanet_large.onnx",
         ),
@@ -391,6 +432,34 @@ impl Registry {
         Ok((entry, path))
     }
 
+    /// `resolve_installed` for a request: through an alias, a Cohere model whose file is missing
+    /// still resolves, so that whisper can answer.
+    pub fn resolve_request(
+        &self,
+        id: &str,
+    ) -> Result<(&'static CatalogEntry, PathBuf), ModelError> {
+        match self.resolve_installed(id) {
+            Err(missing @ ModelError::NotInstalled(_)) => {
+                let entry = self.resolve(id)?;
+                if entry.family == Family::Cohere && entry.id != id {
+                    Ok((entry, self.models_dir().join(entry.file)))
+                } else {
+                    Err(missing)
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The installed `FALLBACK_MODEL`; aliases do not apply to it.
+    pub fn fallback(&self) -> Result<(&'static CatalogEntry, PathBuf), ModelError> {
+        let entry = self.lookup_catalog(FALLBACK_MODEL)?;
+        let path = self
+            .locate(entry)
+            .ok_or_else(|| ModelError::NotInstalled(FALLBACK_MODEL.to_string()))?;
+        Ok((entry, path))
+    }
+
     fn created(path: &std::path::Path) -> u64 {
         std::fs::metadata(path)
             .and_then(|m| m.modified())
@@ -468,7 +537,7 @@ mod tests {
         let mut ids = std::collections::BTreeSet::new();
         for e in CATALOG {
             assert!(ids.insert(e.id), "duplicate id {}", e.id);
-            if e.kind != ModelKind::Diarization {
+            if e.kind != ModelKind::Diarization && e.family == Family::Whisper {
                 assert_eq!(e.file, format!("ggml-{}.bin", e.id), "{}", e.id);
             }
             assert!(e.size > 100_000, "{}", e.id);
@@ -516,6 +585,73 @@ mod tests {
         for e in [diar, voice] {
             assert!(crate::pull::url_allowed(&e.url(), false), "{}", e.id);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cohere_entry_is_pinned_and_the_only_one_of_its_family() {
+        let e = catalog_entry("cohere-transcribe-2").unwrap();
+        assert_eq!(e.file, "cohere-transcribe-2.0-Q8_0.gguf");
+        assert_eq!(e.size, 2_352_361_856);
+        assert_eq!(
+            e.sha256,
+            "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
+        );
+        assert_eq!(e.kind, ModelKind::Transcription);
+        assert_eq!(
+            e.url(),
+            "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/main/cohere-transcribe-2.0-Q8_0.gguf"
+        );
+        assert!(crate::pull::url_allowed(&e.url(), false));
+        let cohere: Vec<_> = CATALOG
+            .iter()
+            .filter(|e| e.family == Family::Cohere)
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(cohere, ["cohere-transcribe-2"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_family_takes_its_own_languages() {
+        let cohere = catalog_entry("cohere-transcribe-2").unwrap();
+        for code in [
+            "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "ko", "vi", "ar",
+        ] {
+            assert!(supports_language(cohere, code), "{code}");
+        }
+        let turbo = catalog_entry("large-v3-turbo").unwrap();
+        for code in ["zh", "ja", "ru", "yue"] {
+            assert!(!supports_language(cohere, code), "{code}");
+            assert!(supports_language(turbo, code), "{code}");
+        }
+        for bad in ["", "EN", "xx", "english"] {
+            assert!(!supports_language(cohere, bad), "{bad:?}");
+            assert!(!supports_language(turbo, bad), "{bad:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_cohere_model_resolves_only_through_an_alias() {
+        let (r, dir) = registry_with(
+            &["ggml-tiny.en.bin"],
+            &[("whisper-1", "cohere-transcribe-2"), ("gone", "large-v3")],
+        );
+        let (entry, path) = r.resolve_request("whisper-1").unwrap();
+        assert_eq!(entry.id, "cohere-transcribe-2");
+        assert_eq!(path, dir.join("cohere-transcribe-2.0-Q8_0.gguf"));
+        for id in ["cohere-transcribe-2", "gone"] {
+            assert_eq!(
+                r.resolve_request(id).unwrap_err(),
+                ModelError::NotInstalled(id.into())
+            );
+        }
+        assert_eq!(
+            r.fallback().unwrap_err(),
+            ModelError::NotInstalled("large-v3-turbo".into())
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

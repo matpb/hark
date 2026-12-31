@@ -1,3 +1,4 @@
+pub mod asr_helper;
 pub mod audio;
 pub mod auth;
 pub mod cli;

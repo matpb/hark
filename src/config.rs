@@ -455,8 +455,12 @@ impl Config {
             ));
         }
         for (id, mode) in &self.models.word_timestamps {
+            // Only whisper models have alignment heads; Cohere's words come from its helper.
+            let cohere = crate::models::catalog_entry(id)
+                .is_some_and(|e| e.family == crate::models::Family::Cohere);
             match (mode.as_str(), crate::engine::dtw_preset(id)) {
                 ("heuristic", _) | ("dtw", Some(_)) => {}
+                ("dtw", None) if cohere => {}
                 ("dtw", None) => {
                     return Err(ConfigError::Invalid(format!(
                         "models.word_timestamps.{id}: no DTW alignment-head preset for this model"
@@ -573,6 +577,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cohere_entry_needs_no_dtw_preset() {
+        let mut cfg = Config::default();
+        cfg.models
+            .word_timestamps
+            .insert("cohere-transcribe-2".into(), "dtw".into());
+        assert!(cfg.validate().is_ok());
+    }
 
     #[test]
     fn zero_interactive_waiting_is_rejected() {

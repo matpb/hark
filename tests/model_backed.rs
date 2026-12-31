@@ -656,6 +656,7 @@ fn request_with_vad(
             ..Default::default()
         },
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        named: true,
     }
 }
 

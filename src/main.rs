@@ -7,7 +7,7 @@ use hark::cli::{Client, SubmitArgs, TranscribeArgs};
 use hark::config::{Config, default_config_path};
 use hark::engine::{ModelRef, Transcriber, WhisperEngine};
 use hark::jobs::JobManager;
-use hark::models::Registry;
+use hark::models::{Family, Registry};
 use hark::server::{self, AppState};
 use hark::vocabulary::VocabularyStore;
 use tracing_subscriber::EnvFilter;
@@ -329,6 +329,14 @@ async fn serve(config: Option<PathBuf>, diarization: bool) -> anyhow::Result<()>
     let stale = hark::pull::remove_stale_parts(registry.models_dir());
     if stale > 0 {
         tracing::info!(count = stale, "removed stale partial model downloads");
+    }
+    if let Ok(entry) = registry.resolve(&cfg.engine.default_model)
+        && entry.family == Family::Cohere
+    {
+        let helper = hark::asr_helper::helper_path();
+        for problem in hark::asr_helper::missing_files(&helper, &registry, entry) {
+            tracing::error!("{problem}");
+        }
     }
     let engine = Arc::new(WhisperEngine::from_config(&cfg, &registry));
     let cfg = Arc::new(cfg);

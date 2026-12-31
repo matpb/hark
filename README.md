@@ -421,6 +421,42 @@ Errors use OpenAI's envelope: `{"error": {"message", "type", "param", "code"}}`.
 
 Set `RUST_LOG=debug` (a systemd drop-in, the plist's `EnvironmentVariables`, or the task's environment) for more detail.
 
+## Choosing the engine
+
+Whisper is the default. Cohere Transcribe 2 is a second engine for Linux with a GPU. It needs the separate `asr-helper` program, at `lib/asr-helper/asr-helper` under your `.local` directory or wherever `HARK_ASR_HELPER` points, and a 2.4 GB model:
+
+```
+hark models pull cohere-transcribe-2
+```
+
+A request picks it with `model=cohere-transcribe-2`. To make it answer `whisper-1` too, set it as the default and restart hark:
+
+```toml
+[engine]
+default_model = "cohere-transcribe-2"
+```
+
+To switch back, set `default_model = "large-v3-turbo"` and restart.
+
+What differs from whisper:
+
+- Languages: `en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `ko`, `vi` and `ar`. Every other language, Chinese and Japanese included, is left to whisper.
+- Vocabulary profiles, `prompt` and `keywords` are ignored. Word corrections still apply.
+- The detected language is not reported: `verbose_json` shows an empty `language` unless the request named one.
+- Segments are sentences built from the word times, at most 30 s each. `tokens` is empty and `avg_logprob` and `no_speech_prob` are 0.
+
+When Cohere cannot answer, a request that reached it through an alias such as `whisper-1` goes to `large-v3-turbo`, which therefore has to be installed; if it is missing or fails too, its error is returned. A request that named `cohere-transcribe-2` never goes to whisper.
+
+| Case | Through an alias | `cohere-transcribe-2` named |
+|---|---|---|
+| A language Cohere lacks | whisper | 400 `unsupported_language` |
+| Less than 3112 MiB of GPU memory free | whisper | 503 `insufficient_gpu_memory` |
+| The helper or the model is missing or cannot load | whisper | 503 `model_unavailable` |
+| A transcription fails (a crash or a hang is retried once first) | whisper | 500 `transcription_failed` |
+| 3 such failures within 10 minutes | whisper directly, for 5 minutes | Cohere is still tried |
+
+Cancelled and busy requests never change engine. A job settles its engine when it is submitted (an unsupported language or an open breaker picks whisper there), and a chunk that fails afterwards fails the job. Every transcription response names the model that answered in the `x-hark-model` header, each fallback is a warning in the log, and `GET /hark/v1/status` counts them under `fallbacks`.
+
 ## Vocabulary profiles
 
 A profile is a list of terms, written as "We talked about A, B and C." at the start of whisper's initial prompt on every chunk, followed by the request's own `prompt`. Whisper recognizes terms better from a sentence than from a bare comma list; set `engine.vocabulary_prompt = "list"` to get `A, B, C` instead. When the request's `prompt` is itself a comma list of two or more terms, its terms join the same sentence. If the result is too long for whisper's prompt limit, profile terms are dropped from the end and the request prompt is kept whole. Text that only repeats a run of the prompt's terms is removed from the result.

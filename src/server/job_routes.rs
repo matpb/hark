@@ -8,14 +8,16 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::{
-    ApiError, AppState, Form, Format, ParsedRequest, internal, parse_format_for, parse_x_diarize,
-    plain, read_form, refuse_embeddings, render_speakers, speaker_error, validate_fields_for,
-    validate_granularities,
+    ApiError, AppState, Form, Format, ParsedRequest, engine_error, internal, parse_format_for,
+    parse_x_diarize, plain, read_form, refuse_embeddings, render_speakers, speaker_error,
+    validate_fields_for, validate_granularities,
 };
+use crate::engine::EngineError;
 use crate::format;
 use crate::jobs::{
     self, JobError, JobOptions, Removed, Source, Status, StoredResult, new_job_id, valid_job_id,
 };
+use crate::models::supports_language;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
@@ -220,15 +222,33 @@ fn job_options(
     req: &ParsedRequest,
     raw_format: Option<&str>,
     diarize: bool,
+    id: &str,
 ) -> Result<JobOptions, ApiError> {
     let vocabulary = state
         .vocabulary
         .resolve(req.vocabulary.as_deref())
         .map_err(ApiError::from)?;
-    let (entry, _) = state
-        .registry
-        .resolve_installed(&req.model)
-        .map_err(|e| ApiError::model(e, "model"))?;
+    let model_error = |e| ApiError::model(e, "model");
+    let asked = state.registry.resolve(&req.model).map_err(model_error)?;
+    let named = asked.id == req.model;
+    let language = req.opts.language.as_deref();
+    if named
+        && let Some(l) = language
+        && !supports_language(asked, l)
+    {
+        let e = EngineError::UnsupportedLanguage {
+            model: asked.id,
+            language: l.to_string(),
+        };
+        return Err(engine_error(e, id));
+    }
+    // The engine of a job is settled here, for all its chunks.
+    let (entry, _) = if !named && state.engine.alias_fallback(id, asked.id, language) {
+        state.registry.fallback()
+    } else {
+        state.registry.resolve_installed(&req.model)
+    }
+    .map_err(model_error)?;
     Ok(JobOptions {
         model: entry.id.to_string(),
         language: req.opts.language.clone(),
@@ -353,8 +373,8 @@ async fn submit_inner(state: &AppState, req: Request) -> Result<Value, ApiError>
         x_diarize.then_some("x_diarize")
     };
     let diarize = check_speakers(state, asked)?;
-    let options = job_options(state, &parsed, raw_format.as_deref(), diarize)?;
     let id = new_job_id().map_err(|e| job_error(e, ""))?;
+    let options = job_options(state, &parsed, raw_format.as_deref(), diarize, &id)?;
     let source = match input {
         Input::Path(raw) => {
             let roots = state.jobs.path_roots().to_vec();

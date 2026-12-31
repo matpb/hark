@@ -24,7 +24,7 @@ use crate::engine::{
 use crate::format;
 use crate::format::Spoken;
 use crate::jobs::JobManager;
-use crate::models::{ModelError, ModelInfo, OPENAI_ALIAS, Registry};
+use crate::models::{ModelError, ModelInfo, OPENAI_ALIAS, Registry, supports_language};
 use crate::pipeline::Transcription;
 use crate::scheduler::Lane;
 use crate::speaker_join::Turn;
@@ -352,6 +352,7 @@ async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
     v["jobs"] = json!({"queued": queued, "running": running});
     v["default_model"] = json!(default_model_id(&state));
     v["diarization"] = state.diarizer.status_json();
+    v["fallbacks"] = json!(state.engine.fallbacks());
     Json(v)
 }
 
@@ -828,6 +829,9 @@ fn engine_error(e: EngineError, request_id: &str) -> ApiError {
         EngineError::KeywordsTooLong { .. } => {
             ApiError::invalid("keywords", "keywords_too_long", e.to_string())
         }
+        EngineError::UnsupportedLanguage { .. } => {
+            ApiError::invalid("language", "unsupported_language", e.to_string())
+        }
         EngineError::NoGpuMemory { .. } => {
             tracing::warn!(request_id, detail = %e, "no GPU memory for the model");
             ApiError {
@@ -943,8 +947,20 @@ async fn transcribe(
     meta.lane = req.lane.as_str();
     let (entry, path) = state
         .registry
-        .resolve_installed(&req.model)
+        .resolve_request(&req.model)
         .map_err(|e| ApiError::model(e, "model"))?;
+    let named = entry.id == req.model;
+    // Refused here so that audio too short for the engine gets the same answer.
+    if named
+        && let Some(language) = &req.opts.language
+        && !supports_language(entry, language)
+    {
+        let e = EngineError::UnsupportedLanguage {
+            model: entry.id,
+            language: language.clone(),
+        };
+        return Err(engine_error(e, id));
+    }
 
     let bytes = req.audio;
     let limits = DecodeLimits {
@@ -985,6 +1001,7 @@ async fn transcribe(
             audio: audio.clone(),
             opts: req.opts.clone(),
             cancel,
+            named,
         };
         let out = tokio::task::spawn_blocking(move || {
             let out = engine.run(&job);
@@ -1006,32 +1023,38 @@ async fn transcribe(
         tracing::debug!(request_id = %id, text = %result.text(), "transcript");
     }
 
-    if req.speakers.is_some() {
+    let mut response = if req.speakers.is_some() {
         let spoken = format::attribute(&result, &turns);
-        return Ok(render_speakers(
+        render_speakers(
             (req.format, req.opts.temperature, &req.granularities),
             &result,
             secs,
             spoken.as_ref(),
-        ));
-    }
-    Ok(match req.format {
-        Format::Json | Format::DiarizedJson => Json(json!({
-            "text": result.text(),
-            "usage": {"type": "duration", "seconds": secs},
-        }))
-        .into_response(),
-        Format::Text => plain(result.text()),
-        Format::Srt => plain(format::render_srt(&result.segments)),
-        Format::Vtt => plain(format::render_vtt(&result.segments)),
-        Format::VerboseJson => Json(format::verbose_json(
-            &result,
-            secs,
-            req.opts.temperature,
-            &req.granularities,
-        ))
-        .into_response(),
-    })
+        )
+    } else {
+        match req.format {
+            Format::Json | Format::DiarizedJson => Json(json!({
+                "text": result.text(),
+                "usage": {"type": "duration", "seconds": secs},
+            }))
+            .into_response(),
+            Format::Text => plain(result.text()),
+            Format::Srt => plain(format::render_srt(&result.segments)),
+            Format::Vtt => plain(format::render_vtt(&result.segments)),
+            Format::VerboseJson => Json(format::verbose_json(
+                &result,
+                secs,
+                req.opts.temperature,
+                &req.granularities,
+            ))
+            .into_response(),
+        }
+    };
+    let answered = result.model.unwrap_or(entry.id);
+    response
+        .headers_mut()
+        .insert("x-hark-model", HeaderValue::from_static(answered));
+    Ok(response)
 }
 
 /// The response of a request that asked for speakers; `spoken` is `None` for "no speech".
