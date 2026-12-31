@@ -32,17 +32,41 @@ cargo run --release --features vulkan -- serve --config dev.toml
 |---|---|
 | `src/main.rs`, `src/cli.rs` | The commands and their output |
 | `src/config.rs` | Config keys, defaults and checks |
-| `src/server.rs` | Router, transcription route, error envelope |
-| `src/server/` | Admin, job and diarization routes |
+| `src/server.rs` | App state and router, model list, health and status |
+| `src/server/transcriptions.rs` | The transcription route and its response |
+| `src/server/form.rs` | Multipart fields and their checks |
+| `src/server/error.rs` | Error envelope |
+| `src/server/host_guard.rs` | `Origin`, `Host` and bearer key checks |
+| `src/server/shutdown.rs` | Listening, signals, drain |
+| `src/redact.rs` | Removes paths from logs and messages |
+| `src/server/*_routes.rs` | Admin, job and diarization routes |
 | `src/auth.rs` | Bearer key |
-| `src/engine.rs` | Model loading, GPU choice, fallback, residency |
-| `src/scheduler.rs` | Lanes, decode states, preemption, recycle |
-| `src/pipeline.rs` | Chunk planning, prompt, word timing, corrections |
+| `src/engine.rs` | `Transcriber` trait and `WhisperEngine`, which routes and runs a request |
+| `src/engine/types.rs` | Options, requests, errors, status objects |
+| `src/engine/whisper_backend.rs` | Model loading, CPU fallback, residency on whisper.cpp |
+| `src/engine/decode.rs` | One whisper decode and the loop repair |
+| `src/engine/gpu.rs` | GPU discovery and choice, device memory |
+| `src/engine/vad.rs` | Silero speech regions |
+| `src/engine/cohere.rs` | The helper's scheduler and loads inside the engine |
+| `src/engine/backend_log.rs` | Recent whisper.cpp log lines |
+| `src/scheduler.rs` | Public scheduler types and the `Backend` trait |
+| `src/scheduler/core.rs` | Pure state machine: lanes, decode states, preemption, recycle |
+| `src/scheduler/core/outcomes.rs` | Finished chunks, loads, failures, status report |
+| `src/scheduler/driver.rs` | `Scheduler` and its threads |
+| `src/pipeline.rs` | Segments, words, spans and chunk limits |
+| `src/pipeline/vad_plan.rs` | Chunk planning and compacted audio |
+| `src/pipeline/prompt.rs` | Initial prompt |
+| `src/pipeline/tokens.rs` | Word timing from tokens |
+| `src/pipeline/repetition.rs` | Repetition loops, collapsed timestamps, final assembly |
+| `src/pipeline/sentences.rs` | Sentence segments for Cohere |
+| `src/pipeline/correction.rs` | Vocabulary casing and `[corrections]` |
 | `src/guard.rs` | Removes text where nobody spoke |
 | `src/vocabulary.rs` | Profiles and their reload |
 | `src/audio.rs` | WAV and `ffmpeg` decoding |
 | `src/format.rs` | Response formats |
-| `src/jobs.rs` | Job store, runner, restart recovery |
+| `src/jobs.rs` | Job records, options and results |
+| `src/jobs/store.rs` | Job files on disk |
+| `src/jobs/runner.rs` | Queue, runner, expiry, restart recovery |
 | `src/models.rs`, `src/pull.rs` | Catalog and downloads |
 | `src/diarize.rs`, `src/speaker_join.rs` | `speaker-helper` process, words to speakers |
 | `src/asr_helper.rs` | `asr-helper` process for Cohere |
@@ -51,7 +75,7 @@ cargo run --release --features vulkan -- serve --config dev.toml
 | `asr-helper/` | The Cohere helper, a crate of its own |
 | `third_party/whisper-rs-sys/` | whisper.cpp with local patches, see [third_party/README.md](third_party/README.md) |
 
-The large unit test modules of `src/<name>.rs` are in `src/<name>/tests.rs` (`src/engine/` also has `pinned_tests.rs`). The small ones stay inside their file.
+The large unit test modules of `src/<name>.rs` are in `src/<name>/tests.rs` (`src/engine/` also has `pinned_tests.rs`). The `pipeline` and `scheduler` tests are split by topic, in `src/<name>/<topic>/tests.rs`, with shared helpers in `src/<name>/tests.rs`. The small ones stay inside their file.
 
 ## Tests
 

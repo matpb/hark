@@ -1,7 +1,18 @@
+use super::runner::{DAY_MS, Pass, Stop};
+use super::store::{JobStore, commit_tmp, write_tmp};
 use super::*;
+use crate::config::Config;
+use crate::diarize::DiarError;
 use crate::engine::{EngineError, Transcriber};
+use crate::engine::{JobChunk, ModelRef};
+use crate::models::Registry;
 use crate::pipeline::Word;
+use crate::pipeline::{self, Span};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("hark-jobs-test-{}-{tag}", std::process::id()));

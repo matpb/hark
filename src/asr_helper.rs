@@ -18,8 +18,8 @@ use crate::config::expand_tilde;
 use crate::engine::{EngineError, IS_DEFAULT, ModelRef, warmup_clip};
 use crate::models::{CatalogEntry, Registry};
 use crate::pipeline::{self, Segment, Span, Word};
+use crate::redact::strip_paths;
 use crate::scheduler::{Backend, ChunkFailure, ChunkOut, ChunkTask, LoadReport};
-use crate::server::strip_paths;
 use crate::sys::lock;
 
 /// Free GPU memory needed before the helper is started.

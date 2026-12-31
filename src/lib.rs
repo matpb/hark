@@ -13,6 +13,7 @@ pub mod models;
 pub mod notify;
 pub mod pipeline;
 pub mod pull;
+mod redact;
 pub mod scheduler;
 pub mod server;
 pub mod speaker_join;

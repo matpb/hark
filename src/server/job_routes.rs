@@ -385,7 +385,7 @@ async fn submit_inner(state: &AppState, req: Request) -> Result<Value, ApiError>
                 .map_err(internal)?
                 .map_err(|e| match e {
                     JobError::Io(msg) => {
-                        tracing::warn!(detail = %super::strip_paths(&msg), "could not stage an upload");
+                        tracing::warn!(detail = %crate::redact::strip_paths(&msg), "could not stage an upload");
                         ApiError::new(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "server_error",

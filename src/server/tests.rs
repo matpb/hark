@@ -1,11 +1,19 @@
 use super::*;
+use crate::audio::AudioError;
+use crate::engine::{DecodeOptions, EngineError, MIN_SAMPLES, ModelRef};
+use crate::pipeline::Transcription;
 use crate::pipeline::{Segment, Word};
 use crate::scheduler::{
     DeviceStatus, LastError, ModelStatus, QueueDepths, RunningStatus, StatusReport,
 };
 use axum::body::Body;
+use axum::body::Bytes;
+use axum::extract::ConnectInfo;
 use axum::http::Request;
+use axum::http::header;
 use http_body_util::BodyExt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 struct Fake;
@@ -2363,58 +2371,4 @@ async fn a_model_with_no_room_beside_the_default_is_a_503_to_retry() {
     }
     let (status, _, text) = call(app, ask(b"base")).await;
     assert_eq!(status, StatusCode::OK, "{text}");
-}
-
-#[test]
-fn path_like_words_are_stripped_from_error_text() {
-    assert_eq!(
-        strip_paths("failed at /home/user/x.rs:4 with oops"),
-        "failed at <path> with oops"
-    );
-    assert_eq!(strip_paths("plain text"), "plain text");
-    assert_eq!(
-        strip_paths(r"failed at C:\Users\bob\x.rs:4 and (D:\tmp) or ..\up with oops"),
-        "failed at <path> and <path> or <path> with oops"
-    );
-}
-
-#[test]
-fn a_path_with_spaces_is_stripped_whole() {
-    for (text, want) in [
-        ("/home/you/My Models/x.gguf: not found", "<path> not found"),
-        (
-            "cannot load /srv/My Models Backup/x.gguf: bad magic",
-            "cannot load <path> bad magic",
-        ),
-        (
-            "cannot load /srv/models/My Model.gguf",
-            "cannot load <path>",
-        ),
-        (
-            r"load C:\Program Files (x86)\hark\x.dll failed",
-            "load <path> failed",
-        ),
-        (
-            "cannot open \"/srv/My Models\": denied",
-            "cannot open <path> denied",
-        ),
-        (
-            "remove '/srv/the model's old files' today",
-            "remove <path> today",
-        ),
-        (
-            "copy /srv/a to /srv/My Files/b failed",
-            "copy <path> to <path> failed",
-        ),
-        (
-            "open /etc/hosts failed, see the log",
-            "open <path> failed, see the log",
-        ),
-        (
-            "/srv/x.gguf is not a model.bin",
-            "<path> is not a model.bin",
-        ),
-    ] {
-        assert_eq!(strip_paths(text), want, "{text}");
-    }
 }

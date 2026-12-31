@@ -1,4 +1,16 @@
+use super::backend_log::{backend_log_marker, backend_log_since, push_backend_log};
+use super::decode::{prompt_token_limit, repair_start, splice_repair};
+use super::whisper_backend::{
+    GuestGuard, Role, decode_threads, device_fault, guest_need_mib, is_device_fault,
+    is_device_fault_code, is_device_memory_failure, is_transient, is_transient_code,
+    next_state_need_mib,
+};
 use super::*;
+use crate::models::Family;
+use crate::pipeline::PromptTooLong;
+use crate::scheduler::ChunkFailure;
+use std::time::Instant;
+use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperError};
 
 #[test]
 fn cpu_states_split_the_thread_budget() {

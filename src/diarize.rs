@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::config::{Config, expand_tilde};
 use crate::models::Registry;
+use crate::redact::strip_paths;
 use crate::scheduler::StatusReport;
-use crate::server::strip_paths;
 use crate::sys::lock;
 
 pub const SLOTS_MAX: u32 = 8;

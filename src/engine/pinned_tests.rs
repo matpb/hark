@@ -3,7 +3,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use super::*;
 #[cfg(target_os = "linux")]
 use crate::asr_helper::tests::{HeldGate, WAIT as HELPER_WAIT, lose_child, pids, until};
+#[cfg(target_os = "linux")]
+use crate::asr_helper::{HelperConfig, Timing};
 use crate::scheduler::LastError;
+use crate::scheduler::{ChunkFailure, LoadReport};
+use std::time::Instant;
 
 /// The bound of a wait for an event; generous, for a loaded machine.
 const WAIT: Duration = Duration::from_secs(30);
