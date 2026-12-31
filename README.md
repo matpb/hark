@@ -455,7 +455,7 @@ What differs from whisper:
 - The detected language is not reported: `verbose_json` shows an empty `language` unless the request named one.
 - Segments are sentences built from the word times, at most 30 s each. `tokens` is empty and `avg_logprob` and `no_speech_prob` are 0.
 
-When Cohere cannot answer, a request that reached it through an alias such as `whisper-1` goes to `large-v3-turbo`, which therefore has to be installed; if it is missing or fails too, its error is returned. A request that named `cohere-transcribe-2` never goes to whisper.
+When Cohere cannot answer, a request that reached it through an alias such as `whisper-1` goes to `large-v3-turbo`, which therefore has to be installed; if it is missing or fails too, its error is returned. A request that named `cohere-transcribe-2` never goes to whisper. To move a single client while whisper stays the default, add `cohere = "cohere-transcribe-2"` under `[aliases]` and set that client's model to `cohere`: it keeps the fallback.
 
 | Case | Through an alias | `cohere-transcribe-2` named |
 |---|---|---|
