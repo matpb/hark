@@ -1101,3 +1101,249 @@ fn an_old_diarization_file_loads_and_is_rewritten_with_the_same_bytes() {
     assert_eq!(std::fs::read_to_string(file).unwrap(), old);
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Stores `left` chunks of a run, then panics, which ends the runner thread with the job still running.
+struct Crasher {
+    left: AtomicUsize,
+    crashed: AtomicBool,
+}
+
+impl Transcriber for Crasher {
+    fn transcribe(
+        &self,
+        _m: &ModelRef,
+        _a: &[f32],
+        _o: &DecodeOptions,
+    ) -> Result<Transcription, EngineError> {
+        unreachable!("run_job_chunk is overridden")
+    }
+
+    fn plan_chunks(&self, _a: &[f32], _o: &DecodeOptions, _c: &AtomicBool) -> Option<Vec<Span>> {
+        Some(
+            (0..4)
+                .map(|i| Span {
+                    start: i * 16000,
+                    end: (i + 1) * 16000,
+                })
+                .collect(),
+        )
+    }
+
+    fn run_job_chunk(&self, c: &JobChunk) -> Result<crate::scheduler::ChunkOut, EngineError> {
+        if self.left.load(Ordering::SeqCst) == 0 {
+            self.crashed.store(true, Ordering::SeqCst);
+            panic!("simulated crash");
+        }
+        self.left.fetch_sub(1, Ordering::SeqCst);
+        let t = c.index as f64;
+        Ok(crate::scheduler::ChunkOut {
+            segments: vec![seg(0, t, t + 1.0, &format!(" c{}", c.index))],
+            detected: Some("en".into()),
+        })
+    }
+}
+
+fn job_json(m: &JobManager, id: &str) -> Value {
+    let path = m.store.job_dir(id).join("job.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Starts `m`, lets its run store `chunks` chunks and crash, then opens the store again.
+fn crash_after(m: Arc<JobManager>, engine: &Arc<Crasher>, chunks: usize) -> Arc<JobManager> {
+    engine.left.store(chunks, Ordering::SeqCst);
+    engine.crashed.store(false, Ordering::SeqCst);
+    m.start();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !engine.crashed.load(Ordering::SeqCst) {
+        assert!(Instant::now() < end, "the run never reached the crash");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    m.stop();
+    let (cfg, registry) = (m.cfg.clone(), m.registry.clone());
+    drop(m);
+    reopen(cfg, registry, engine.clone())
+}
+
+fn crasher() -> Arc<Crasher> {
+    Arc::new(Crasher {
+        left: AtomicUsize::new(0),
+        crashed: AtomicBool::new(false),
+    })
+}
+
+#[test]
+fn a_job_that_crashes_hark_three_times_fails_and_the_next_one_runs() {
+    let engine = crasher();
+    let (mut m, base) = manager("crash-loop", engine.clone());
+    let (bad, next) = ("job_aaaaaaaaaaaaaaaa", "job_bbbbbbbbbbbbbbbb");
+    for id in [bad, next] {
+        let file = m.stage_upload(id, b"audio").unwrap();
+        m.submit(id.into(), opts(), Source::Upload { file })
+            .unwrap();
+        m.store.write_audio(id, &vec![0.0; 4 * 16000]).unwrap();
+    }
+    for crash in 1..=2 {
+        m = crash_after(m, &engine, 0);
+        let rec = m.get(bad).unwrap();
+        assert_eq!(rec.status, Status::Queued, "after crash {crash}");
+        assert_eq!(job_json(&m, bad)["attempts"], json!(crash));
+        assert!(rec.view().get("attempts").is_none());
+    }
+    m = crash_after(m, &engine, 0);
+
+    let rec = m.get(bad).unwrap();
+    let want = "hark stopped unexpectedly 3 times while running this job";
+    assert_eq!(rec.status, Status::Failed);
+    assert_eq!(rec.error.as_deref(), Some(want));
+    assert!(rec.finished_ms.is_some());
+    assert_eq!(job_json(&m, bad)["status"], json!("failed"));
+    assert_eq!(job_json(&m, bad)["error"], json!(want));
+    assert!(
+        !m.store.audio_path(bad).exists(),
+        "the audio is left behind"
+    );
+
+    engine.left.store(4, Ordering::SeqCst);
+    m.start();
+    wait_for(&m, next, Status::Succeeded);
+    assert_eq!(m.get(bad).unwrap().status, Status::Failed);
+    m.stop();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_job_that_crashed_three_times_while_decoding_loses_its_upload() {
+    let (m, base) = manager("crash-decode", fake());
+    let id = "job_aaaaaaaaaaaaaaaa";
+    let file = m.stage_upload(id, b"audio").unwrap();
+    let options = JobOptions {
+        diarize: true,
+        ..opts()
+    };
+    m.submit(id.into(), options, Source::Upload { file })
+        .unwrap();
+    let mut stored = job_json(&m, id);
+    stored["status"] = json!("running");
+    stored["attempts"] = json!(3);
+    let path = m.store.job_dir(id).join("job.json");
+    std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let upload = m.store.job_dir(id).join("upload.bin");
+    assert!(upload.is_file());
+    let (cfg, registry, engine) = (m.cfg.clone(), m.registry.clone(), m.engine.clone());
+    drop(m);
+    let m = reopen(cfg, registry, engine);
+    let rec = m.get(id).unwrap();
+    assert_eq!(rec.status, Status::Failed);
+    assert_eq!(rec.diarization, Some(DiarStatus::failed("job_failed")));
+    assert!(!upload.exists(), "the upload is left behind");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_stored_chunk_resets_the_crash_count() {
+    let engine = crasher();
+    let (mut m, base) = manager("crash-progress", engine.clone());
+    let id = "job_aaaaaaaaaaaaaaaa";
+    let file = m.stage_upload(id, b"audio").unwrap();
+    m.submit(id.into(), opts(), Source::Upload { file })
+        .unwrap();
+    m.store.write_audio(id, &vec![0.0; 4 * 16000]).unwrap();
+    for (chunks, attempts) in [(0, 1), (0, 2), (1, 0), (0, 1), (0, 2), (1, 0), (1, 0)] {
+        m = crash_after(m, &engine, chunks);
+        assert_eq!(m.get(id).unwrap().status, Status::Queued);
+        assert_eq!(job_json(&m, id)["attempts"], json!(attempts));
+    }
+    engine.left.store(4, Ordering::SeqCst);
+    m.start();
+    wait_for(&m, id, Status::Succeeded);
+    m.stop();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Holds every chunk until the run is cancelled.
+struct UntilCancelled {
+    entered: AtomicUsize,
+}
+
+impl Transcriber for UntilCancelled {
+    fn transcribe(
+        &self,
+        _m: &ModelRef,
+        _a: &[f32],
+        _o: &DecodeOptions,
+    ) -> Result<Transcription, EngineError> {
+        unreachable!("run_job_chunk is overridden")
+    }
+
+    fn run_job_chunk(&self, c: &JobChunk) -> Result<crate::scheduler::ChunkOut, EngineError> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        while !c.cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(EngineError::Cancelled)
+    }
+}
+
+#[test]
+fn a_clean_stop_never_counts_as_a_crash() {
+    let engine = Arc::new(UntilCancelled {
+        entered: AtomicUsize::new(0),
+    });
+    let (mut m, base) = manager("clean-stops", engine.clone());
+    let id = "job_aaaaaaaaaaaaaaaa";
+    let file = m.stage_upload(id, b"audio").unwrap();
+    m.submit(id.into(), opts(), Source::Upload { file })
+        .unwrap();
+    m.store.write_audio(id, &vec![0.0; 16000]).unwrap();
+    for stop in 1..=4 {
+        m.start();
+        let end = Instant::now() + Duration::from_secs(20);
+        while engine.entered.load(Ordering::SeqCst) < stop {
+            assert!(Instant::now() < end, "run {stop} never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(job_json(&m, id)["attempts"], json!(1));
+        m.stop();
+        assert_eq!(job_json(&m, id)["attempts"], json!(0), "after stop {stop}");
+        let (cfg, registry) = (m.cfg.clone(), m.registry.clone());
+        drop(m);
+        m = reopen(cfg, registry, engine.clone());
+        assert_eq!(m.get(id).unwrap().status, Status::Queued);
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_running_job_json_without_attempts_is_requeued() {
+    let (m, base) = manager("old-attempts", fake());
+    let id = "job_aaaaaaaaaaaaaaaa";
+    let mut rec = JobRecord::new(id.into(), opts(), Source::Path { path: "/x".into() }, 1);
+    rec.status = Status::Running;
+    m.store.write_job(&rec).unwrap();
+    let mut stored = job_json(&m, id);
+    stored.as_object_mut().unwrap().remove("attempts");
+    let path = m.store.job_dir(id).join("job.json");
+    std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let (cfg, registry, engine) = (m.cfg.clone(), m.registry.clone(), m.engine.clone());
+    drop(m);
+    let m = reopen(cfg, registry, engine);
+    assert_eq!(m.get(id).unwrap().status, Status::Queued);
+    assert_eq!(job_json(&m, id)["attempts"], json!(0));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_staged_name_that_leaves_the_job_directory_is_refused() {
+    let (m, base) = manager("staged-name", fake());
+    let id = "job_aaaaaaaaaaaaaaaa";
+    for name in [
+        "", "a/b", "/a", r"a\b", r"\a", r"..\a", r"C:\a", "C:a", "z:", ".hidden", "a\0b",
+    ] {
+        assert_eq!(m.store.staged_path(id, name), None, "{name:?}");
+    }
+    assert_eq!(
+        m.store.staged_path(id, "upload.bin"),
+        Some(m.store.job_dir(id).join("upload.bin"))
+    );
+    let _ = std::fs::remove_dir_all(base);
+}

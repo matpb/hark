@@ -40,7 +40,7 @@ Run it as your own user; it refuses root. The installer:
 4. downloads the default model and the voice activity model;
 5. runs `hark doctor`.
 
-The previous binary, unit and helper are kept with a `.prev` suffix. When the service does not start or answer, a download fails or `hark doctor` reports a FAIL, the installer puts them back, restarts the previous version and exits with an error. On a first install there is nothing to put back: the service is stopped and disabled, and the files stay for you to inspect.
+The previous binary, unit and helper are kept with a `.prev` suffix. When a file cannot be put in place, the service does not start or answer, a download fails or `hark doctor` reports a FAIL, the installer puts them back, restarts the previous version and exits with an error. On a first install there is nothing to put back: the service is stopped and disabled, and the files stay for you to inspect.
 
 `scripts/install.sh --no-models` skips the downloads. `hark doctor` then fails for the missing model, which the installer reports without undoing the install.
 
@@ -61,6 +61,12 @@ scripts/install-macos.sh
 The installer copies the binary to `~/.local/bin/hark` and the helper to `~/.local/lib/speaker-helper/`, clears the quarantine flag, and loads `~/Library/LaunchAgents/com.matpb.hark.plist`. hark starts at login and restarts if it dies. The installer then waits for hark to answer and downloads the models; `--no-models` skips both.
 
 It writes no config file: the defaults apply until you create one from `scripts/config.example.toml`.
+
+`~/.local/bin` is not on the default macOS PATH. Add it for zsh, then open a new terminal:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
 
 ### Windows
 

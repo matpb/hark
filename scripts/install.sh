@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs hark (built here, or bundled in a release archive) as a systemd user service and runs `hark doctor`; rerun to upgrade. Downloads the default and VAD models unless --no-models is given.
-# Also copies an archive's speaker-helper/ to ~/.local/lib/speaker-helper (previous kept as .prev); a failed health wait, model pull or doctor run restores the previous binary, unit and helper (with --no-models a doctor failure is only reported).
+# Also copies an archive's speaker-helper/ to ~/.local/lib/speaker-helper (previous kept as .prev); a failed or interrupted replacement, health wait, model pull or doctor run restores the previous binary, unit and helper (with --no-models a doctor failure is only reported).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,7 +33,7 @@ if [[ -f speaker-helper/speaker-helper ]]; then HELPER_SRC="$PWD/speaker-helper"
 HELPER_DIR="$HOME/.local/lib/speaker-helper"
 
 if ! command -v ffmpeg >/dev/null; then
-  echo "missing required tool: ffmpeg (hark decodes audio with it); install it with your package manager, for example sudo apt install ffmpeg or sudo dnf install ffmpeg, then rerun scripts/install.sh" >&2
+  echo "missing required tool: ffmpeg (hark decodes audio with it); install it with your package manager, for example sudo apt install ffmpeg or sudo dnf install ffmpeg-free, then rerun scripts/install.sh" >&2
   exit 1
 fi
 tools=(systemctl timeout)
@@ -54,25 +54,41 @@ mkdir -p "$BIN_DIR" "$UNIT_DIR" "$CONF_DIR"
 place() {
   local src="$1" dst="$2" mode="$3" tmp
   tmp="$(dirname "$dst")/.$(basename "$dst").new.$$"
-  cp "$src" "$tmp"
-  chmod "$mode" "$tmp"
-  mv -f "$tmp" "$dst"
+  cp "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dst"
 }
 
-# Stages the helper next to its final place, keeps the one in use as .prev and renames the new one into place.
+# Keeps the helper in use as .prev and renames the staged one into place.
 install_helper() {
+  if [[ -e "$HELPER_DIR" ]]; then
+    rm -rf "$HELPER_DIR.prev"
+    had_helper=1
+    mv "$HELPER_DIR" "$HELPER_DIR.prev"
+  fi
+  new_helper=1
+  mv "$HELPER_DIR.new" "$HELPER_DIR"
+}
+
+cleanup() {
+  rm -f "$BIN_DIR"/.*.new.$$ "$UNIT_DIR"/.*.new.$$ "$CONF_DIR"/.*.new.$$
+  if [[ -n "$HELPER_SRC" ]]; then rm -rf "$HELPER_DIR.new"; fi
+}
+trap cleanup EXIT
+
+# Every source is staged before anything is replaced, so HARK_INSTALL_BIN may be hark.prev itself.
+staged_bin="$BIN_DIR/.hark.staged.new.$$"
+staged_unit="$UNIT_DIR/.hark.service.staged.new.$$"
+staged_config="$CONF_DIR/.config.toml.staged.new.$$"
+cp "$SRC_BIN" "$staged_bin"
+chmod 755 "$staged_bin"
+cp scripts/hark.service "$staged_unit"
+chmod 644 "$staged_unit"
+if [[ ! -e "$CONFIG" ]]; then cp scripts/config.example.toml "$staged_config"; fi
+if [[ -n "$HELPER_SRC" ]]; then
   mkdir -p "$(dirname "$HELPER_DIR")"
   rm -rf "$HELPER_DIR.new"
   cp -a "$HELPER_SRC" "$HELPER_DIR.new"
   chmod +x "$HELPER_DIR.new/speaker-helper"
-  if [[ -e "$HELPER_DIR" ]]; then
-    rm -rf "$HELPER_DIR.prev"
-    mv "$HELPER_DIR" "$HELPER_DIR.prev"
-    had_helper=1
-  fi
-  mv "$HELPER_DIR.new" "$HELPER_DIR"
-  new_helper=1
-}
+fi
 
 had_bin=0
 had_unit=0
@@ -80,22 +96,6 @@ had_helper=0
 new_helper=0
 if [[ -e "$BIN" ]]; then place "$BIN" "$BIN.prev" 755; had_bin=1; fi
 if [[ -e "$UNIT" ]]; then place "$UNIT" "$UNIT.prev" 644; had_unit=1; fi
-
-place "$SRC_BIN" "$BIN" 755
-echo "binary: $BIN"
-place scripts/hark.service "$UNIT" 644
-echo "unit: $UNIT"
-if [[ -n "$HELPER_SRC" ]]; then
-  install_helper
-  echo "speaker-helper: $HELPER_DIR"
-fi
-
-if [[ -e "$CONFIG" ]]; then
-  echo "config: $CONFIG kept"
-else
-  cp scripts/config.example.toml "$CONFIG"
-  echo "config: $CONFIG written (commented defaults)"
-fi
 
 # Healthy means `status` of the installed binary gets an answer; it reads the address and key from the config.
 # On failure HEALTH_ERROR holds what status last said, which names the address it asked.
@@ -121,13 +121,20 @@ restart_service() {
 }
 
 rollback() {
+  trap - ERR
+  trap '' INT TERM
   echo "rolling back to the previous install" >&2
-  if (( had_bin )); then place "$BIN.prev" "$BIN" 755; fi
-  if (( had_unit )); then place "$UNIT.prev" "$UNIT" 644; fi
-  if (( new_helper )); then
+  if (( had_bin )); then place "$BIN.prev" "$BIN" 755 || echo "could not restore $BIN from $BIN.prev" >&2; fi
+  if (( had_unit )); then place "$UNIT.prev" "$UNIT" 644 || echo "could not restore $UNIT from $UNIT.prev" >&2; fi
+  if (( had_helper )); then
+    # Without a .prev the helper in use was never moved away.
+    if [[ -e "$HELPER_DIR.prev" ]]; then
+      { rm -rf "$HELPER_DIR" && cp -a "$HELPER_DIR.prev" "$HELPER_DIR"; } || echo "could not restore $HELPER_DIR from $HELPER_DIR.prev" >&2
+    fi
+  elif (( new_helper )); then
     rm -rf "$HELPER_DIR"
-    if (( had_helper )); then cp -a "$HELPER_DIR.prev" "$HELPER_DIR"; fi
   fi
+  trap - INT TERM
   if (( had_bin )); then
     # A crash loop can leave the unit at its start limit, which refuses a restart.
     systemctl --user reset-failed hark.service >/dev/null 2>&1 || true
@@ -143,6 +150,30 @@ rollback() {
   fi
 }
 
+abort() {
+  rollback
+  exit 1
+}
+
+# From the first replacement until the service answers, a failure or an interrupt restores the previous install.
+set -E
+trap abort ERR INT TERM
+mv -f "$staged_bin" "$BIN"
+echo "binary: $BIN"
+mv -f "$staged_unit" "$UNIT"
+echo "unit: $UNIT"
+if [[ -n "$HELPER_SRC" ]]; then
+  install_helper
+  echo "speaker-helper: $HELPER_DIR"
+fi
+
+if [[ -e "$CONFIG" ]]; then
+  echo "config: $CONFIG kept"
+else
+  mv -f "$staged_config" "$CONFIG"
+  echo "config: $CONFIG written (commented defaults)"
+fi
+
 echo "== service"
 # With Type=notify the restart exits 1 when hark dies before READY, so the health wait decides.
 restart_service || echo "restarting hark.service failed; checking whether hark comes up anyway" >&2
@@ -154,6 +185,7 @@ if ! wait_healthy; then
   rollback
   exit 1
 fi
+trap - ERR INT TERM
 echo "health: ${HEALTH#status: }"
 
 if (( PULL_MODELS )); then

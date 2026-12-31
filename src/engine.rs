@@ -1,3 +1,5 @@
+//! `Transcriber` and `WhisperEngine`, which routes each request to a backend and runs it.
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

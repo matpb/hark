@@ -209,7 +209,7 @@ curl 'http://127.0.0.1:8797/hark/v1/jobs/job_k3v7q2m5x4a6b2cd/result?response_fo
 
 ### Restarts and retention
 
-After a restart a running job continues from its first unfinished chunk, and a job that was still decoding its audio decodes it again. Finished jobs are deleted after `jobs.keep_results_days` (7 by default).
+After a restart a running job continues from its first unfinished chunk, and a job that was still decoding its audio decodes it again. A job during which hark stops unexpectedly 3 times in a row, with no chunk finished in between, fails with `hark stopped unexpectedly 3 times while running this job`. Finished jobs are deleted after `jobs.keep_results_days` (7 by default).
 
 ## Models
 

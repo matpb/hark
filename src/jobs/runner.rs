@@ -24,6 +24,22 @@ const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 pub(super) const DAY_MS: u64 = 86_400_000;
 /// How long a delete waits for the runner to finish winding down a cancelled job.
 const WIND_DOWN_WAIT: Duration = Duration::from_secs(15);
+/// Runs without a stored chunk or a clean stop after which an interrupted job is failed, not requeued.
+const MAX_ATTEMPTS: u32 = 3;
+
+/// Marks `rec` failed with a client-safe `message`.
+fn mark_failed(rec: &mut JobRecord, message: String) {
+    rec.status = Status::Failed;
+    rec.error = Some(message);
+    rec.finished_ms = Some(now_ms());
+    if rec
+        .diarization
+        .as_ref()
+        .is_some_and(|d| matches!(d.status, DiarState::Pending | DiarState::Running))
+    {
+        rec.diarization = Some(DiarStatus::failed("job_failed"));
+    }
+}
 
 struct Current {
     id: String,
@@ -135,7 +151,18 @@ impl JobManager {
                     continue;
                 }
             };
-            if rec.status == Status::Running {
+            if rec.status == Status::Running && rec.attempts >= MAX_ATTEMPTS {
+                let message = format!(
+                    "hark stopped unexpectedly {MAX_ATTEMPTS} times while running this job"
+                );
+                tracing::warn!(job = %id, error = %message, "job failed");
+                mark_failed(&mut rec, message);
+                if let Err(e) = self.store.write_job(&rec) {
+                    tracing::warn!(job = %id, error = %e, "could not fail an interrupted job");
+                    continue;
+                }
+                self.remove_job_audio(&id, &rec.source);
+            } else if rec.status == Status::Running {
                 rec.status = Status::Queued;
                 let done = self.store.done_chunks(&id);
                 if done > 0 {
@@ -149,6 +176,12 @@ impl JobManager {
             }
             st.jobs.insert(id, rec);
         }
+    }
+
+    /// Removes what a failed job no longer needs: its decoded audio and staged upload.
+    fn remove_job_audio(&self, id: &str, source: &Option<Source>) {
+        self.store.remove_audio(id);
+        self.store.remove_staged(id, source);
     }
 
     /// Starts the runner thread: queued jobs one at a time, then the hourly expiry sweep.
@@ -377,6 +410,7 @@ impl JobManager {
         let rec = st.jobs.get_mut(&id)?;
         rec.status = Status::Running;
         rec.started_ms.get_or_insert_with(now_ms);
+        rec.attempts = rec.attempts.saturating_add(1);
         let snapshot = rec.clone();
         if let Err(e) = self.store.write_job(&snapshot) {
             tracing::error!(job = %id, error = %e, "could not persist a job start");
@@ -423,23 +457,13 @@ impl JobManager {
             Err(Stop::Failed(msg)) => {
                 tracing::warn!(job = %id, error = %msg, "job failed");
                 let message = crate::redact::strip_any_path(msg);
-                if self.update_running(id, |r| {
-                    r.status = Status::Failed;
-                    r.error = Some(message);
-                    r.finished_ms = Some(now_ms());
-                    if r.diarization.as_ref().is_some_and(|d| {
-                        matches!(d.status, DiarState::Pending | DiarState::Running)
-                    }) {
-                        r.diarization = Some(DiarStatus::failed("job_failed"));
-                    }
-                }) {
-                    self.store.remove_audio(id);
-                    self.store
-                        .remove_staged(id, &self.get(id).and_then(|r| r.source));
+                if self.update_running(id, |r| mark_failed(r, message)) {
+                    self.remove_job_audio(id, &self.get(id).and_then(|r| r.source));
                 }
             }
             Err(Stop::Halted) => {
                 if self.shutdown.load(Ordering::SeqCst) {
+                    self.update_running(id, |r| r.attempts = 0);
                     tracing::info!(job = %id, "job stopped for shutdown; it resumes at its next chunk");
                 } else {
                     tracing::info!(job = %id, "job cancelled");
@@ -564,6 +588,7 @@ impl JobManager {
             if !self.update_running(id, |r| {
                 r.progress = progress;
                 r.language = pin;
+                r.attempts = 0;
             }) {
                 return Err(Stop::Halted);
             }

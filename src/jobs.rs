@@ -181,6 +181,9 @@ pub struct JobRecord {
     pub resumed_from_chunk: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diarization: Option<DiarStatus>,
+    /// Runs since the last stored chunk or clean stop; a job that keeps ending hark is failed on it.
+    #[serde(default)]
+    pub attempts: u32,
 }
 
 impl JobRecord {
@@ -201,6 +204,7 @@ impl JobRecord {
             chunks: None,
             language: None,
             resumed_from_chunk: None,
+            attempts: 0,
         }
     }
 

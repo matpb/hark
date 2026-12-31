@@ -42,7 +42,7 @@ KILL_LOG = b"asr helper killed"
 
 # `whisper-1` request fields as each client app sends them.
 JSON_CLIENT = {"model": "whisper-1", "response_format": "json"}
-MIDMEETING = {
+MEETING = {
     "model": "whisper-1",
     "response_format": "verbose_json",
     "timestamp_granularities[]": ["word", "segment"],
@@ -474,12 +474,12 @@ class Trial:
         first = f", first: {bad[0]}" if bad else ""
         self.say(not bad, "a json previews", f"30 batch requests, slowest {ms(slowest)} (limit 8000 ms), {len(bad)} bad{first}")
 
-    def check_midmeeting(self):
-        r = self.post(self.clip(300), MIDMEETING, x_priority="batch", language="en")
+    def check_meeting(self):
+        r = self.post(self.clip(300), MEETING, x_priority="batch", language="en")
         problems = shape_problems(r.body, 300) if r.status == 200 else ["no body"]
         language = r.body.get("language") if r.status == 200 else None
         count = len(r.body.get("words", [])) if r.status == 200 else 0
-        self.say(answered(r) and not problems and count > 0, "b midmeeting 300 s",
+        self.say(answered(r) and not problems and count > 0, "b meeting 300 s",
                  f"{describe(r)}, {ms(r.secs)}, {count} words, problems: {', '.join(problems) or 'none'}")
         self.say(language == "english", "b language sent", f"en sent, english reported: {language == 'english'}")
         bad, slowest, unnamed = [], 0.0, 0
@@ -487,7 +487,7 @@ class Trial:
             if end % 10 == 0:
                 self.quiet()
             start = max(0, end - 30)
-            r = self.post(self.clip(end - start, start), MIDMEETING, x_priority="interactive")
+            r = self.post(self.clip(end - start, start), MEETING, x_priority="interactive")
             slowest = max(slowest, r.secs)
             problems = shape_problems(r.body, end - start) if r.status == 200 else ["no body"]
             unnamed += r.status == 200 and r.body.get("language") == ""
@@ -534,7 +534,7 @@ class Trial:
             fmts += ["diarized_json text", "diarized_json segments"]
         for fmt in fmts:
             name, _, part = fmt.partition(" ")
-            r = self.post(clip, MIDMEETING if name == "verbose_json" else {**JSON_CLIENT, "response_format": name})
+            r = self.post(clip, MEETING if name == "verbose_json" else {**JSON_CLIENT, "response_format": name})
             text = text_of(r)
             if r.status == 200 and part in ("segments", "words"):
                 text = " ".join(x["word" if part == "words" else "text"] for x in r.body[part])
@@ -553,7 +553,7 @@ class Trial:
         if not self.diarize:
             self.say(True, "e diarize", f"skipped, {DIAR_FILE} is not in --models")
             return
-        r = self.post(self.clip(300), MIDMEETING, x_diarize="true")
+        r = self.post(self.clip(300), MEETING, x_diarize="true")
         words = r.body["words"] if r.status == 200 else []
         speakers = [w["speaker"] for w in words if w.get("speaker")]
         self.say(answered(r) and bool(speakers), "e diarize",
@@ -750,7 +750,7 @@ def run_trial(args, tmp, server):
 
     for name, check in (
         ("a json client", trial.check_json_client),
-        ("b midmeeting", trial.check_midmeeting),
+        ("b meeting", trial.check_meeting),
         ("c wspr", trial.check_wspr),
         ("d corrections", trial.check_corrections),
         ("e diarize", trial.check_diarize),

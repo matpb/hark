@@ -67,7 +67,8 @@ With Docker on Linux, start the container with `--add-host=host.docker.internal:
 | Upload of a transcription | memory, then a private temporary file when `ffmpeg` decodes it | the audio is decoded |
 | Upload of a job | the job's folder under `jobs.dir` | the audio is decoded |
 | Decoded audio of a job | the job's folder | the job ends |
-| Transcript, speaker turns, `prompt`, vocabulary, keywords, corrections and source path of a job | the job's folder | you delete the job, or `jobs.keep_results_days` (7) |
+| Source path of a path job | the job's folder | the audio is decoded; a job that ends before that keeps it until the job is deleted |
+| Transcript, speaker turns, `prompt`, vocabulary, keywords and corrections of a job | the job's folder | you delete the job, or `jobs.keep_results_days` (7) |
 | Models | `models.dir` | you delete them |
 | Voiceprints | nowhere | they exist only in the response |
 
@@ -79,7 +80,7 @@ A path job reads your file where it is and never changes it. The path is resolve
 
 Each request logs one line: its id, lane, model, audio length, waiting time and speed. Transcript text is never logged at info level or above. It appears at debug level only when you set both `server.log_text = true` and `RUST_LOG=debug`. Prompts, keywords and voiceprints are never logged.
 
-Error messages sent to clients hold no file paths. A request id in the message finds the details in the log.
+File paths in error messages sent to clients are replaced with `<path>`. A request id in the message finds the details in the log.
 
 ## What hark sends
 

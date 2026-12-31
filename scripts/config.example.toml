@@ -1,7 +1,8 @@
 # hark configuration. Every key is shown with its default; an empty file works too.
 # Keys whose default differs per OS are commented out and show the Linux one, so a copy of this file fits any OS.
-# [vocabulary.*] reloads on SIGHUP (Linux: `systemctl --user kill -s HUP hark`, macOS: `pkill -HUP -x hark`; not on
-# Windows). Term files and an imported Wspr config.json reload when they change. Other keys need a restart.
+# [vocabulary.*] reloads on SIGHUP (Linux: `systemctl --user kill -s HUP hark`, macOS:
+# `launchctl kill SIGHUP gui/$(id -u)/com.matpb.hark`; not on Windows). Term files and an imported Wspr config.json
+# reload when they change. Other keys need a restart.
 
 [server]
 listen = "127.0.0.1:8797"        # non-loopback is refused unless allow_non_loopback = true

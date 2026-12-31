@@ -99,3 +99,11 @@ if (( PULL_MODELS )); then
     exit 1
   }
 fi
+
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *)
+    echo "$BIN_DIR is not on your PATH; add it for zsh with this line, then open a new terminal:"
+    echo '  echo '\''export PATH="$HOME/.local/bin:$PATH"'\'' >> ~/.zshrc'
+    ;;
+esac

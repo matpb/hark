@@ -211,7 +211,7 @@ const FFMPEG_HINT: &str = "winget install Gyan.FFmpeg";
 const UNIT_LABEL: &str = "systemd unit";
 #[cfg(not(any(target_os = "macos", windows)))]
 const FFMPEG_HINT: &str =
-    "use your package manager, for example apt install ffmpeg or dnf install ffmpeg";
+    "use your package manager, for example apt install ffmpeg or dnf install ffmpeg-free";
 
 fn check_ffmpeg() -> Verdict {
     ffmpeg_verdict(&crate::audio::ffmpeg_program())

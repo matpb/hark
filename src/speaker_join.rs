@@ -1,6 +1,5 @@
-//! Assigns each transcribed word to a speaker slot inside the Them track.
-//!
-//! Pure: the turns come from a diarizer, outside this module. Nothing here reads audio or storage.
+//! Assigns each transcribed word to a speaker slot.
+//! Pure: the turns come from a diarizer, and nothing here reads audio or storage.
 
 use serde::{Deserialize, Serialize};
 

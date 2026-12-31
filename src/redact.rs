@@ -1,7 +1,7 @@
 //! Removes file system paths from log lines and client messages.
 
-/// Replaces every path (a word with `/` or `\`, or a `C:` drive prefix, and the rest of a spaced path) with
-/// `<path>`, so log lines and client messages never carry file system layout.
+/// Replaces every path (a `C:` drive prefix, or a word with `/` or `\` that looks like a path, and the rest
+/// of a spaced path) with `<path>`, so log lines and client messages never carry file system layout.
 pub(crate) fn strip_paths(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut out = Vec::with_capacity(words.len());
@@ -27,11 +27,14 @@ pub(crate) fn strip_any_path(text: String) -> String {
     }
 }
 
+/// A word with one separator, such as `Input/output`, needs a path's start or an extension.
 fn is_path_word(w: &str) -> bool {
-    w.contains('/') || w.contains('\\') || has_drive(w.trim_start_matches(['(', '"', '\'', '[']))
+    let separators = w.matches(['/', '\\']).count();
+    has_drive(w.trim_start_matches(['(', '"', '\'', '[']))
+        || (separators > 0 && (separators > 1 || starts_path(w) || has_extension(w)))
 }
 
-fn has_drive(w: &str) -> bool {
+pub(crate) fn has_drive(w: &str) -> bool {
     let b = w.as_bytes();
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
@@ -55,7 +58,8 @@ fn path_end(words: &[&str], start: usize) -> usize {
         if words[i - 1].ends_with([':', ',', ';', ')', ']', '"', '\'']) || starts_path(w) {
             break;
         }
-        if is_path_word(w) || (!has_extension(words[end]) && has_extension(w)) {
+        // Inside a path any separator continues it.
+        if w.contains(['/', '\\']) || (!has_extension(words[end]) && has_extension(w)) {
             end = i;
         }
     }
@@ -139,5 +143,43 @@ mod tests {
         ] {
             assert_eq!(strip_paths(text), want, "{text}");
         }
+    }
+
+    #[test]
+    fn a_word_with_one_slash_is_a_path_only_when_it_looks_like_one() {
+        for text in [
+            "Input/output error (os error 5)",
+            "audio/wav  is not supported",
+            "(and/or) 24/7",
+        ] {
+            assert_eq!(strip_any_path(text.into()), text);
+        }
+        assert_eq!(
+            strip_paths("Input/output error (os error 5)"),
+            "Input/output error (os error 5)"
+        );
+        for word in [
+            "models/base.bin",
+            "a/b/c",
+            r"a\b\c",
+            "/tmp",
+            "~/models",
+            "./run",
+            "../up",
+            r".\run",
+            r"\\server",
+            "C:",
+            "(/tmp)",
+        ] {
+            assert_eq!(
+                strip_paths(&format!("open {word}")),
+                "open <path>",
+                "{word}"
+            );
+        }
+        assert_eq!(
+            strip_paths("cannot open /srv/My Models/old: Input/output error"),
+            "cannot open <path> Input/output error"
+        );
     }
 }

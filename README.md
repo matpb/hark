@@ -27,7 +27,7 @@ Your audio never leaves your machine. The only outbound connection hark makes is
 
 The default model, whisper large-v3-turbo, takes 1.6 GB on disk. Loaded, it uses about 2.8 GB of GPU memory with the default two decode states, or 2.2 GB with one. Two long transcriptions at once raise the 2.8 GB to about 3.1 GB. Smaller models start at 32 MB: `hark models list` shows them all, and [docs/configuration.md](docs/configuration.md#a-profile-for-an-8-gb-card) has settings for a smaller card.
 
-`ffmpeg` decodes everything except 16 kHz WAV files, so install it first (`apt install ffmpeg`, `dnf install ffmpeg`, `brew install ffmpeg` or `winget install Gyan.FFmpeg`).
+`ffmpeg` decodes everything except 16 kHz WAV files, so install it first (`apt install ffmpeg`, `dnf install ffmpeg-free`, `brew install ffmpeg` or `winget install Gyan.FFmpeg`).
 
 ## Quick start
 
@@ -67,6 +67,12 @@ curl http://127.0.0.1:8797/v1/audio/transcriptions -F file=@memo.m4a -F model=wh
 {"text": "Remember to water the plants before Friday.", "usage": {"type": "duration", "seconds": 3.4}}
 ```
 
+On macOS, `~/.local/bin` is not on the default PATH. Add it for zsh, then open a new terminal:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
 If something fails, run `hark doctor`, then see [docs/troubleshooting.md](docs/troubleshooting.md). Checksums, upgrades, uninstalling and building from source are in [docs/install.md](docs/install.md).
 
 ## Point your app at it
@@ -101,7 +107,7 @@ Two kinds of clients need more:
 
 ## Privacy and security
 
-hark listens on `127.0.0.1` by default and refuses any other address until you allow it. Without a key, every account on your computer can use it. Transcript text stays out of the log, uploads are deleted once decoded, and finished jobs are deleted after 7 days. The details are in [docs/security.md](docs/security.md).
+hark listens on `127.0.0.1` by default and refuses any other address until you allow it. Without a key, every account on your computer can use it. Transcript text stays out of the log, uploads are deleted once decoded, and finished jobs are deleted after 7 days. The details are in [docs/security.md](docs/security.md). To report a vulnerability, see [SECURITY.md](https://github.com/matpb/hark/blob/main/SECURITY.md).
 
 ## Documentation
 

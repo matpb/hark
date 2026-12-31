@@ -112,11 +112,11 @@ impl JobStore {
         Ok(NAME.to_string())
     }
 
-    /// Path of a staged upload; a name with separators, a dot prefix or NUL is refused.
+    /// Path of a staged upload; a name with separators, a drive colon, a dot prefix or NUL is refused.
     pub fn staged_path(&self, id: &str, file: &str) -> Option<PathBuf> {
         let plain = !file.is_empty()
-            && !file.contains('/')
-            && !file.contains('\0')
+            && !file.contains(['/', '\\', '\0'])
+            && !crate::redact::has_drive(file)
             && !file.starts_with('.');
         (plain && valid_job_id(id)).then(|| self.job_dir(id).join(file))
     }

@@ -22,7 +22,7 @@ An error message that ends with a request id, such as `(request req_...)`, has i
 
 ### The installer says `ffmpeg` is missing
 
-Install it (`apt install ffmpeg` or `dnf install ffmpeg`) and run the installer again.
+Install it (`apt install ffmpeg` or `dnf install ffmpeg-free`) and run the installer again.
 
 ### The service does not become ready
 
@@ -126,7 +126,7 @@ When hark sees both GPUs and picks the wrong one, set `engine.device = "gpu:N"` 
 
 **Cause.** The service does not find `ffmpeg` on its PATH. Only 16 kHz WAV files work without it.
 
-**Fix.** Install it: `apt install ffmpeg`, `dnf install ffmpeg`, `brew install ffmpeg` or `winget install Gyan.FFmpeg`. No restart is needed on Linux and macOS when it lands in a usual folder. On Windows, sign out and in again so the task sees the new PATH.
+**Fix.** Install it: `apt install ffmpeg`, `dnf install ffmpeg-free`, `brew install ffmpeg` or `winget install Gyan.FFmpeg`. No restart is needed on Linux and macOS when it lands in a usual folder. On Windows, sign out and in again so the task sees the new PATH.
 
 ### 400 `invalid_audio`
 

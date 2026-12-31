@@ -166,7 +166,7 @@ python3 scripts/cohere.py --hark target/release/hark --helper ~/.local/lib/asr-h
 
 ## Release
 
-`scripts/release.sh` builds, tests and publishes the archives for the three systems from a clean `main` that matches `origin/main`. The version comes from `Cargo.toml`.
+`scripts/release.sh` builds, tests and publishes the archives for the three systems from a clean `main` that matches `origin/main`; a dry run only warns when it differs. The version comes from `Cargo.toml`.
 
 1. Run `scripts/release.sh --help` for the tools, machines and `HARK_RELEASE_*` variables it needs.
 2. Run `scripts/release.sh --dry-run`. It builds, signs and smoke-tests everything, without a tag or a release.

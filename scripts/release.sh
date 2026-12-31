@@ -9,12 +9,13 @@ usage() {
   cat <<'HELP'
 usage: scripts/release.sh [--dry-run]
 
---dry-run builds and smokes everything but creates no tag and no release. HARK_RELEASE_ALLOW_DIRTY=1
+--dry-run builds and smokes everything but creates no tag and no release; HEAD may differ from origin/main
+(a warning), and the local commit is built. HARK_RELEASE_ALLOW_DIRTY=1
 (dry run only) packages a snapshot of the tracked working tree instead of refusing a dirty tree.
 
 Prerequisites
   - podman (Linux build in a Debian 12 container, Linux smoke in Ubuntu 22.04)
-  - gh, authenticated for the repository; a clean main branch equal to origin/main
+  - gh, authenticated for the repository; a clean main branch, equal to origin/main for a release
   - key-based ssh to an Apple Silicon Mac with Rust, Xcode command line tools, a Developer ID Application certificate
     and a notarytool keychain profile (macOS build, signing, notarization and smoke)
   - key-based ssh to a Windows machine with OpenSSH and PowerShell (Windows smoke)
@@ -114,7 +115,11 @@ fi
 [[ "$(git symbolic-ref -q HEAD || true)" == refs/heads/main ]] || die "HEAD is not on main"
 git fetch -q origin main || die "cannot fetch origin/main"
 commit="$(git rev-parse HEAD)"
-[[ "$commit" == "$(git rev-parse origin/main)" ]] || die "HEAD $commit is not origin/main $(git rev-parse origin/main)"
+if [[ "$commit" != "$(git rev-parse origin/main)" ]]; then
+  mismatch="HEAD $commit is not origin/main $(git rev-parse origin/main)"
+  if [[ $dry == 1 ]]; then echo "warning: $mismatch (dry run)"
+  else die "$mismatch"; fi
+fi
 if [[ $dry == 0 ]]; then
   git rev-parse -q --verify "refs/tags/$tag" >/dev/null && die "tag $tag already exists locally"
   [[ -z "$(git ls-remote --tags origin "refs/tags/$tag")" ]] || die "tag $tag already exists on origin"
@@ -347,7 +352,7 @@ GATE
   helper_gate_report macos "$n" "$hits"
 }
 
-# ---- macOS: build on the Air from the exact commit
+# ---- macOS: build on the Mac from the exact commit
 build_macos() {
   log "macos build ($MAC_HOST)"
   caffeinate_pid="$(ssh "$MAC_HOST" 'nohup caffeinate -dimsu -t 2400 >/dev/null 2>&1 & echo $!')"
@@ -393,6 +398,7 @@ build_windows() {
   local exe; exe="$(scripts/build-windows.sh | tail -1)"
   [[ -f "$exe" ]] || die "windows build produced no exe"
   check_glslc "windows" "$root/target/x86_64-pc-windows-msvc/release/build"
+  check_cpu_baseline "$exe"
   [[ "$(git rev-parse HEAD)" == "$commit" ]] || die "HEAD moved during the build"
   local d; d="$(stage_dir x86_64-windows "$exe:hark.exe" scripts/install-windows.ps1:scripts/install-windows.ps1 \
     scripts/config.example.toml:scripts/config.example.toml README.md:README.md)"
@@ -451,7 +457,7 @@ log "linux smoke ($SMOKE_IMAGE)"
 smoke_out="$(podman run --rm --security-opt label=disable -v "$dist:/d:ro" -v "$serve_smoke:/serve-smoke.sh:ro" -v "$helper_smoke:/helper-smoke.sh:ro" "$SMOKE_IMAGE" bash -c '
   set -u
   mkdir /t && tar -xzf /d/hark-x86_64-linux.tar.gz -C /t && cd /t/hark-*/
-  [ -f scripts/install.sh ] && [ -f scripts/hark.service ] && [ -f scripts/config.example.toml ] && [ -f README.md ] && [ -f LICENSE ] && [ -f THIRD_PARTY_LICENSES.md ] && [ -x speaker-helper/speaker-helper ] && [ -d speaker-helper/lib ] || { echo "archive layout wrong"; exit 3; }
+  [ -f scripts/install.sh ] && [ -f scripts/hark.service ] && [ -f scripts/config.example.toml ] && [ -f README.md ] && [ -f LICENSE ] && [ -f THIRD_PARTY_LICENSES.md ] && [ -f docs/install.md ] && [ -x speaker-helper/speaker-helper ] && [ -d speaker-helper/lib ] || { echo "archive layout wrong"; exit 3; }
   if ./hark --version; then echo "BARE: runs with nothing installed"
   else
     echo "BARE: fails with nothing installed: $(ldd ./hark | grep "not found" | tr "\n" " ")"
@@ -471,7 +477,7 @@ linux_needs="$(grep -E '^(BARE|WITH)' <<<"$smoke_out" | tr '\n' ';')"
 
 log "macos smoke ($MAC_HOST)"
 scp -q "$dist/hark-aarch64-macos.tar.gz" "$MAC_HOST:hark-release/smoke.tgz"
-if mac_out="$(ssh "$MAC_HOST" 'cd ~/hark-release && rm -rf smoke && mkdir smoke && tar -xzf smoke.tgz -C smoke && cd smoke/hark-*/ && test -f scripts/install-macos.sh && test -f scripts/macos/com.matpb.hark.plist && test -f LICENSE && test -f THIRD_PARTY_LICENSES.md && ./hark --version && bash -s -- "$PWD"' < "$serve_smoke" 2>&1)" \
+if mac_out="$(ssh "$MAC_HOST" 'cd ~/hark-release && rm -rf smoke && mkdir smoke && tar -xzf smoke.tgz -C smoke && cd smoke/hark-*/ && test -f scripts/install-macos.sh && test -f scripts/macos/com.matpb.hark.plist && test -f LICENSE && test -f THIRD_PARTY_LICENSES.md && test -f docs/install.md && ./hark --version && bash -s -- "$PWD"' < "$serve_smoke" 2>&1)" \
   && mac_helper_out="$(ssh "$MAC_HOST" 'cd ~/hark-release/smoke/hark-*/ && bash -s -- "$PWD"' < "$helper_smoke" 2>&1)"; then
   smoke_macos=PASS
 fi
@@ -491,7 +497,7 @@ try {
   if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
   Expand-Archive -Path $zip -DestinationPath $dir
   $root = (Get-ChildItem -Path $dir -Directory | Select-Object -First 1).FullName
-  foreach ($f in "hark.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "scripts\install-windows.ps1", "scripts\config.example.toml", "README.md") {
+  foreach ($f in "hark.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "scripts\install-windows.ps1", "scripts\config.example.toml", "README.md", "docs\install.md") {
     if (-not (Test-Path (Join-Path $root $f))) { throw "missing $f in archive" }
   }
   $exe = Join-Path $root "hark.exe"

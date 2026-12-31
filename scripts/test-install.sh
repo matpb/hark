@@ -86,7 +86,7 @@ STUB
 }
 
 run_install() {
-  PATH="${INSTALL_PATH:-$STUBS:$PATH}" HARK_INSTALL_BIN="$WORK/hark-new" HARK_INSTALL_HEALTH_SECS="${HEALTH_SECS:-2}" \
+  PATH="${INSTALL_PATH:-$STUBS:$PATH}" HARK_INSTALL_BIN="${INSTALL_BIN:-$WORK/hark-new}" HARK_INSTALL_HEALTH_SECS="${HEALTH_SECS:-2}" \
     bash "${INSTALL_SCRIPT:-$ROOT/scripts/install.sh}" "$@" > "$SANDBOX/out.log" 2>&1
 }
 
@@ -205,7 +205,7 @@ new_binary 0
 if INSTALL_PATH="$BARE" run_install; then fail "install succeeded without ffmpeg"; fi
 untouched || { cat "$SANDBOX/out.log"; fail "an install without ffmpeg changed something"; }
 [[ "$(wc -l < "$SANDBOX/out.log")" == 1 ]] || { cat "$SANDBOX/out.log"; fail "expected one message"; }
-grep -q "^missing required tool: ffmpeg .*apt install ffmpeg.*dnf install ffmpeg" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "no ffmpeg message with an install hint"; }
+grep -q "^missing required tool: ffmpeg .*apt install ffmpeg.*dnf install ffmpeg-free" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "no ffmpeg message with an install hint"; }
 new_sandbox noffmpegfresh
 rm -rf "$HOME"
 mkdir -p "$HOME"
@@ -319,6 +319,78 @@ grep -q "# new" "$HOME/.local/bin/hark" || fail "new binary not installed"
 [[ "$(helper_marker "$HOME/.local/lib/speaker-helper")" == helper-keep && ! -e "$HOME/.local/lib/speaker-helper.prev" ]] || fail "an archive without a helper touched the installed one"
 ! grep -q "speaker-helper:" "$SANDBOX/out.log" || fail "printed a helper line without a helper"
 
+# Puts a $1 (cp or mv) in $SANDBOX/bin that runs $3 instead of the first call whose arguments match the glob $2.
+break_tool() {
+  mkdir -p "$SANDBOX/bin"
+  cat > "$SANDBOX/bin/$1" <<STUB
+#!/usr/bin/env bash
+if [[ "\$*" == $2 && ! -e "\$SANDBOX/broke" ]]; then
+  touch "\$SANDBOX/broke"
+  $3
+fi
+exec $(command -v "$1") "\$@"
+STUB
+  chmod +x "$SANDBOX/bin/$1"
+}
+
+# An install over an old binary, unit and helper in which tool $1 breaks as break_tool describes.
+run_broken_install() { # $1 = tool, $2 = argument glob, $3 = what it does instead, $4 = sandbox name
+  new_sandbox "$4"
+  new_binary 0
+  mkdir -p "$HOME/.local/lib/speaker-helper/lib"
+  echo helper-old > "$HOME/.local/lib/speaker-helper/lib/libfake.so.1"
+  cp "$HOME/.local/bin/hark" "$SANDBOX/hark.before"
+  cp "$HOME/.config/systemd/user/hark.service" "$SANDBOX/unit.before"
+  break_tool "$1" "$2" "$3"
+  local arch; arch="$(make_archive helper-new "arch-$4")"
+  if INSTALL_PATH="$SANDBOX/bin:$STUBS:$PATH" INSTALL_SCRIPT="$arch/scripts/install.sh" run_install; then
+    fail "$4: the install succeeded"
+  fi
+  [[ -e "$SANDBOX/broke" ]] || { cat "$SANDBOX/out.log"; fail "$4: $1 was never broken"; }
+  cmp -s "$HOME/.local/bin/hark" "$SANDBOX/hark.before" || { cat "$SANDBOX/out.log"; fail "$4: binary not restored"; }
+  cmp -s "$HOME/.config/systemd/user/hark.service" "$SANDBOX/unit.before" || { cat "$SANDBOX/out.log"; fail "$4: unit not restored"; }
+  [[ "$(helper_marker "$HOME/.local/lib/speaker-helper")" == helper-old ]] || { cat "$SANDBOX/out.log"; fail "$4: helper not restored"; }
+  [[ -z "$(find "$HOME" -name '*.new*')" ]] || { find "$HOME" -name '*.new*'; fail "$4: staged files left behind"; }
+}
+
+# The trap ran the rollback once and the previous service was restarted.
+rolled_back() {
+  [[ "$(grep -c "rolling back" "$SANDBOX/out.log")" == 1 ]] || { cat "$SANDBOX/out.log"; fail "$1: expected one rollback"; }
+  [[ "$(grep -c "restart hark.service" "$SANDBOX/systemctl.log")" == 1 ]] || { cat "$SANDBOX/systemctl.log"; fail "$1: previous service not restarted"; }
+  grep -q "previous version is running again" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "$1: the old version did not come back"; }
+}
+
+echo "== a unit copy that fails halfway leaves the previous install"
+run_broken_install cp '*scripts/hark.service" "*' 'echo partial > "${@: -1}"; exit 1' halfunit
+
+echo "== a helper copy that fails halfway leaves the previous install"
+run_broken_install cp '*-a" "*speaker-helper.new' 'mkdir -p "${@: -1}/lib"; exit 1' halfhelper
+
+echo "== a helper swap that fails after the binary and unit are in place restores all three"
+run_broken_install mv '*speaker-helper.new" "*' 'exit 1' swaphelper
+rolled_back swaphelper
+
+echo "== a binary that cannot be put in place restores the previous install"
+run_broken_install mv '*/.local/bin/hark' 'exit 1' swapbin
+rolled_back swapbin
+
+sigs=(TERM)
+# A shell started in the background ignores SIGINT and cannot trap it.
+if bash -c 'trap "exit 0" INT; kill -INT $$; exit 1'; then sigs+=(INT); fi
+for sig in "${sigs[@]}"; do
+  echo "== SIG$sig between two replacements restores the previous install"
+  run_broken_install mv '*/systemd/user/hark.service' "$(command -v mv) \"\$@\"; kill -$sig \$PPID; exit 0" "signal$sig"
+  rolled_back "signal$sig"
+done
+
+echo "== HARK_INSTALL_BIN may be the previous binary, ~/.local/bin/hark.prev"
+new_sandbox fromprev
+new_binary 0
+cp "$WORK/hark-new" "$HOME/.local/bin/hark.prev"
+INSTALL_BIN="$HOME/.local/bin/hark.prev" run_install || { cat "$SANDBOX/out.log"; fail "installing from hark.prev failed"; }
+grep -q "# new" "$HOME/.local/bin/hark" || { cat "$SANDBOX/out.log"; fail "hark.prev was not installed"; }
+grep -q "# old" "$HOME/.local/bin/hark.prev" || fail "the replaced binary is not the new hark.prev"
+
 ! ls "$WORK"/*/forbidden.log >/dev/null 2>&1 || { cat "$WORK"/*/forbidden.log; fail "install.sh called curl or python3"; }
 
 echo "== install-macos.sh copies the helper the same way (stubbed Darwin)"
@@ -366,6 +438,15 @@ HEALTH_SECS=20 run_mac_pull || { cat "$SANDBOX/out.log"; fail "macOS install wit
 grep -q "^models pull --defaults$" "$SANDBOX/pull.log" || fail "macOS: models not pulled"
 ! grep -q "warning: ffmpeg" "$SANDBOX/out.log" || fail "macOS: warned although ffmpeg is there"
 ! grep -q "8797" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: a message names a fixed port"; }
+
+echo "== install-macos.sh prints the PATH line only when ~/.local/bin is not on PATH"
+path_line='echo '\''export PATH="$HOME/.local/bin:$PATH"'\'' >> ~/.zshrc'
+new_sandbox macpath
+new_binary 0
+run_mac_pull || { cat "$SANDBOX/out.log"; fail "macOS install failed"; }
+grep -qF -- "$path_line" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: no PATH line"; }
+INSTALL_PATH="$STUBS:$HOME/.local/bin:$PATH" run_mac_pull || { cat "$SANDBOX/out.log"; fail "macOS install failed with the folder on PATH"; }
+! grep -qF "zshrc" "$SANDBOX/out.log" || { cat "$SANDBOX/out.log"; fail "macOS: PATH line although the folder is on PATH"; }
 
 echo "== install-macos.sh names the address hark gave when it never answers"
 new_sandbox macdown
