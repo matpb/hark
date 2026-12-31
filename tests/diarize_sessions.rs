@@ -29,6 +29,13 @@ mod support;
 const DIAR_FILE: &str = "Nemotron-3-Diarization.q8_0.gguf";
 const EMBED_FILE: &str = "nemo_en_titanet_large.onnx";
 
+/// The `--device` value for the fake engine's GPU; on macOS the helper picks the GPU itself.
+const GPU_ARG: &str = if cfg!(target_os = "macos") {
+    "auto"
+} else {
+    "Test GPU"
+};
+
 struct Eng {
     degraded: bool,
     vram: Option<u64>,
@@ -498,7 +505,7 @@ async fn one_session_at_a_time_and_delete_frees_the_slot() {
         .to_string();
     assert_eq!(id.len(), 64);
     assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(v["device"], "gpu:Test GPU");
+    assert_eq!(v["device"], format!("gpu:{GPU_ARG}"));
     assert_eq!(v["slots_max"], 8);
     assert_eq!(v["voiceprint_model"], "titanet-large-192");
     assert_400(&open(&r.app, "{}").await, S, "session_limit");
@@ -701,7 +708,7 @@ async fn the_helper_gets_the_exact_argv() {
             "--diar-model",
             format!("{m}/{DIAR_FILE}"),
             "--device",
-            "Test GPU",
+            GPU_ARG,
             "--reserve-mib",
             "1234",
             "--lease-secs",
@@ -835,7 +842,7 @@ async fn status_shows_the_session_without_id_or_vectors() {
     audio(&r.app, id, secs(1)).await;
     let (_, s) = json_req(&r.app, "GET", "/hark/v1/status", None).await;
     let session = &s["diarization"]["session"];
-    assert_eq!(session["device"], "gpu:Test GPU");
+    assert_eq!(session["device"], format!("gpu:{GPU_ARG}"));
     assert_eq!(session["slots"], 2);
     assert_eq!(session["vram_mib"], 959);
     assert!(session["age_secs"].is_u64());
@@ -1011,7 +1018,7 @@ async fn an_upload_returns_lettered_turns_and_the_exact_offline_argv() {
             "--diar-model",
             format!("{m}/{DIAR_FILE}"),
             "--device",
-            "Test GPU",
+            GPU_ARG,
             "--reserve-mib",
             "1234",
             "--embeddings",
@@ -1022,7 +1029,7 @@ async fn an_upload_returns_lettered_turns_and_the_exact_offline_argv() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["samples"], 64_000);
     let s = diar_status(&r).await;
-    assert_eq!(s["device"], "gpu:Test GPU");
+    assert_eq!(s["device"], format!("gpu:{GPU_ARG}"));
     assert!(s["device_reason"].is_null(), "{s}");
     assert!(s["last_error"].is_null(), "{s}");
 }
@@ -1192,7 +1199,7 @@ async fn a_failed_gpu_pass_reruns_once_on_cpu_with_its_reason() {
         let (st, v) = diarize(&r, &wav_16k(2), None).await;
         assert_eq!(st, StatusCode::OK, "{tag}: {v}");
         assert_eq!(v["speakers"], json!(["A", "B"]), "{tag}");
-        assert_eq!(run_devices(&r), ["Test GPU", "cpu"], "{tag}");
+        assert_eq!(run_devices(&r), [GPU_ARG, "cpu"], "{tag}");
         let s = diar_status(&r).await;
         assert_eq!(s["device"], "cpu", "{tag}");
         assert_eq!(s["device_reason"], reason, "{tag}");
@@ -1219,7 +1226,7 @@ async fn model_problems_are_not_retried_on_cpu() {
         E,
         "voiceprint_model_unavailable",
     );
-    assert_eq!(run_devices(&r), ["Test GPU"]);
+    assert_eq!(run_devices(&r), [GPU_ARG]);
     let r = rig(
         "fexit4b",
         Opts {
@@ -1235,7 +1242,7 @@ async fn model_problems_are_not_retried_on_cpu() {
         X,
         "diarizer_not_installed",
     );
-    assert_eq!(run_devices(&r), ["Test GPU"]);
+    assert_eq!(run_devices(&r), [GPU_ARG]);
 }
 
 #[tokio::test]
@@ -1249,7 +1256,7 @@ async fn a_failing_cpu_pass_is_diarization_failed_and_the_next_request_works() {
     );
     let res = diarize(&r, &wav_16k(1), None).await;
     assert_400(&res, X, "diarization_failed");
-    assert_eq!(run_devices(&r), ["Test GPU", "cpu"]);
+    assert_eq!(run_devices(&r), [GPU_ARG, "cpu"]);
     assert_eq!(diar_status(&r).await["last_error"], "diarization_failed");
     let (st, _) = json_req(&r.app, "GET", "/health", None).await;
     assert_eq!(st, StatusCode::OK);

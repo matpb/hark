@@ -1070,17 +1070,17 @@ impl HelperBackend {
     }
 
     /// A close is waiting for the supervisor.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn closing(&self) -> bool {
         self.shared.closing.load(Ordering::SeqCst) > 0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn reserve_mib(&self) -> u64 {
         (lock(&self.shared.gate).reserve_mib)()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn default_model(&self) -> Option<&'static str> {
         self.shared.default_model
     }

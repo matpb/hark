@@ -6,6 +6,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use serde_json::Value;
@@ -31,6 +32,7 @@ fn normalized(text: &str) -> String {
         .join(" ")
 }
 
+#[cfg(target_os = "linux")]
 fn have_discrete_gpu() -> bool {
     hark::engine::enumerate_gpus().iter().any(|g| g.discrete)
 }
