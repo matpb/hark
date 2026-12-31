@@ -51,6 +51,8 @@ cargo run --release --features vulkan -- serve --config dev.toml
 | `asr-helper/` | The Cohere helper, a crate of its own |
 | `third_party/whisper-rs-sys/` | whisper.cpp with local patches, see [third_party/README.md](third_party/README.md) |
 
+The large unit test modules of `src/<name>.rs` are in `src/<name>/tests.rs` (`src/engine/` also has `pinned_tests.rs`). The small ones stay inside their file.
+
 ## Tests
 
 Tests that need model weights, a GPU, the network or recordings are marked `#[ignore]` with the reason, so `cargo test` leaves them out. `scripts/test.sh` runs them.
