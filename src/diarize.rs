@@ -15,6 +15,7 @@ use crate::config::{Config, expand_tilde};
 use crate::models::Registry;
 use crate::scheduler::StatusReport;
 use crate::server::strip_paths;
+use crate::sys::lock;
 
 pub const SLOTS_MAX: u32 = 8;
 /// Most samples the helper accepts in one frame (10 s at 16 kHz).
@@ -230,7 +231,7 @@ impl Diarizer {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.state)
     }
 
     pub fn enabled(&self) -> bool {
@@ -249,6 +250,28 @@ impl Diarizer {
 
     fn diar_model(&self) -> Option<PathBuf> {
         self.model_file(&self.config.diarization.model)
+    }
+
+    /// The helper and the diarization model, or `diarizer_not_installed` under `param`.
+    fn helper_and_model(&self, param: &'static str) -> Result<(PathBuf, PathBuf), DiarError> {
+        self.helper_path()
+            .zip(self.diar_model())
+            .ok_or_else(|| DiarError {
+                param,
+                code: "diarizer_not_installed",
+                message: "the speaker helper or the diarization model is not installed; see diarization.helper and `hark models pull nemotron3-diar`".into(),
+            })
+    }
+
+    fn voiceprint_missing(&self, param: &'static str) -> DiarError {
+        DiarError {
+            param,
+            code: "voiceprint_model_not_installed",
+            message: format!(
+                "the voiceprint model is not installed; run `hark models pull {}`",
+                self.config.diarization.voiceprint_model
+            ),
+        }
     }
 
     fn embed_model(&self) -> Option<PathBuf> {
@@ -275,13 +298,13 @@ impl Diarizer {
                 State::Live(s) => json!({
                     "device": s.device,
                     "age_secs": s.started.elapsed().as_secs(),
-                    "slots": s.slots.lock().unwrap_or_else(|p| p.into_inner()).len(),
+                    "slots": lock(&s.slots).len(),
                     "vram_mib": s.vram_mib,
                 }),
                 _ => Value::Null,
             }
         };
-        let stats = self.files.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let stats = lock(&self.files.stats);
         json!({
             "enabled": self.enabled(),
             "installed": self.installed(),
@@ -323,21 +346,10 @@ impl Diarizer {
         if !cfg.enabled {
             return Err(disabled());
         }
-        let (Some(helper), Some(diar_model)) = (self.helper_path(), self.diar_model()) else {
-            return Err(session_err(
-                "diarizer_not_installed",
-                "the speaker helper or the diarization model is not installed; see diarization.helper and `hark models pull nemotron3-diar`",
-            ));
-        };
+        let (helper, diar_model) = self.helper_and_model(SESSION_PARAM)?;
         let embed_model = self.embed_model();
         if x_embeddings && embed_model.is_none() {
-            return Err(session_err(
-                "voiceprint_model_not_installed",
-                format!(
-                    "the voiceprint model is not installed; run `hark models pull {}`",
-                    cfg.voiceprint_model
-                ),
-            ));
+            return Err(self.voiceprint_missing(SESSION_PARAM));
         }
         if status.degraded {
             return Err(session_err(
@@ -350,11 +362,6 @@ impl Diarizer {
             helper_auto_device(&status.device.name)
         } else {
             cfg.device.clone()
-        };
-        let device = if device == "cpu" {
-            "cpu".into()
-        } else {
-            device
         };
 
         {
@@ -465,7 +472,7 @@ impl Diarizer {
     }
 
     fn note_slots(s: &Session, v: &Value) {
-        let mut slots = s.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slots = lock(&s.slots);
         for t in v["turns"].as_array().into_iter().flatten() {
             if let Some(n) = t["slot"].as_u64() {
                 slots.insert(n as u32);
@@ -530,20 +537,9 @@ impl Diarizer {
         if !self.enabled() {
             return Err(file_disabled());
         }
-        if self.helper_path().is_none() || self.diar_model().is_none() {
-            return Err(file_err(
-                "diarizer_not_installed",
-                "the speaker helper or the diarization model is not installed; see diarization.helper and `hark models pull nemotron3-diar`",
-            ));
-        }
+        self.helper_and_model(DIAR_PARAM)?;
         if x_embeddings && !self.voiceprint_model_installed() {
-            return Err(embed_err(
-                "voiceprint_model_not_installed",
-                format!(
-                    "the voiceprint model is not installed; run `hark models pull {}`",
-                    self.config.diarization.voiceprint_model
-                ),
-            ));
+            return Err(self.voiceprint_missing(EMBED_PARAM));
         }
         Ok(())
     }
@@ -584,26 +580,13 @@ impl Diarizer {
         if !cfg.enabled {
             return Err(file_disabled());
         }
-        let (Some(helper), Some(diar_model)) = (self.helper_path(), self.diar_model()) else {
-            return Err(file_err(
-                "diarizer_not_installed",
-                "the speaker helper or the diarization model is not installed; see diarization.helper and `hark models pull nemotron3-diar`",
-            ));
-        };
-        let embed_model = if x_embeddings {
-            let Some(m) = self.embed_model() else {
-                return Err(embed_err(
-                    "voiceprint_model_not_installed",
-                    format!(
-                        "the voiceprint model is not installed; run `hark models pull {}`",
-                        cfg.voiceprint_model
-                    ),
-                ));
-            };
-            Some(m)
-        } else {
-            None
-        };
+        let (helper, diar_model) = self.helper_and_model(DIAR_PARAM)?;
+        let embed_model = x_embeddings
+            .then(|| {
+                self.embed_model()
+                    .ok_or_else(|| self.voiceprint_missing(EMBED_PARAM))
+            })
+            .transpose()?;
         let (device, reason) = if cfg.device == "cpu" {
             ("cpu".to_string(), Some("configured"))
         } else if status.degraded {
@@ -651,7 +634,7 @@ impl Diarizer {
             let started = Instant::now();
             let out = run_file_pass(&plan);
             let wall = started.elapsed().as_secs_f64();
-            let mut st = files.stats.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = lock(&files.stats);
             if let Some(l) = out.load_secs {
                 st.load_secs = Some(l);
             }
@@ -700,20 +683,14 @@ impl Diarizer {
                 "the speaker helper is not installed; see diarization.helper",
             ));
         };
-        let Some(model) = self.embed_model() else {
-            return Err(embed_err(
-                "voiceprint_model_not_installed",
-                format!(
-                    "the voiceprint model is not installed; run `hark models pull {}`",
-                    self.config.diarization.voiceprint_model
-                ),
-            ));
-        };
+        let model = self
+            .embed_model()
+            .ok_or_else(|| self.voiceprint_missing(EMBED_PARAM))?;
         Ok((helper, model))
     }
 
     /// Voiceprints for `turns` over `samples` through `speaker-helper embed`; blocking.
-    pub fn embed_blocking(&self, samples: &[f32], turns: &[Turn]) -> Result<Value, DiarError> {
+    pub fn embed_blocking(&self, samples: &[f32], turns: &[EmbedTurn]) -> Result<Value, DiarError> {
         let (helper, model) = self.embed_ready()?;
         let dir = TempDir::create().map_err(|e| {
             embed_err(
@@ -1144,14 +1121,14 @@ fn same_id(a: &str, b: &str) -> bool {
 
 /// One turn of an embed request.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Turn {
+pub struct EmbedTurn {
     pub slot: u32,
     pub start: f64,
     pub end: f64,
 }
 
 /// Parses and checks the `turns` field of `POST /hark/v1/embed`.
-pub fn parse_turns(text: &str) -> Result<Vec<Turn>, String> {
+pub fn parse_turns(text: &str) -> Result<Vec<EmbedTurn>, String> {
     let v: Value =
         serde_json::from_str(text).map_err(|e| format!("turns is not valid JSON: {e}"))?;
     let list = v.as_array().ok_or("turns must be a JSON array")?;
@@ -1167,7 +1144,7 @@ pub fn parse_turns(text: &str) -> Result<Vec<Turn>, String> {
             let start = t["start"].as_f64().filter(|x| x.is_finite() && *x >= 0.0);
             let end = t["end"].as_f64().filter(|x| x.is_finite());
             match (start, end) {
-                (Some(start), Some(end)) if end > start => Ok(Turn {
+                (Some(start), Some(end)) if end > start => Ok(EmbedTurn {
                     slot: slot as u32,
                     start,
                     end,
@@ -1599,5 +1576,63 @@ mod tests {
         ] {
             assert!(parse_turns(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn not_installed_errors_name_the_asking_param_code_and_message() {
+        let dir = std::env::temp_dir().join(format!("hark-diar-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("helper");
+        std::fs::write(&helper, b"x").unwrap();
+        let diarizer = |helper: &std::path::Path| {
+            let mut cfg = Config::default();
+            cfg.diarization.enabled = true;
+            cfg.diarization.helper = helper.display().to_string();
+            let registry = Registry::new(vec![dir.clone()], Default::default());
+            Diarizer::new(Arc::new(cfg), Arc::new(registry))
+        };
+        let error = |param, code, message: &str| DiarError {
+            param,
+            code,
+            message: message.into(),
+        };
+        let status = StatusReport::default();
+        let audio = Arc::new(vec![0.0f32; 16]);
+
+        let none = diarizer(&dir.join("absent"));
+        let both = "the speaker helper or the diarization model is not installed; see diarization.helper and `hark models pull nemotron3-diar`";
+        let session = error("x_diarize_session", "diarizer_not_installed", both);
+        let file = error("x_diarize", "diarizer_not_installed", both);
+        assert_eq!(none.open(false, &status).await.unwrap_err(), session);
+        assert_eq!(none.file_ready(false).unwrap_err(), file);
+        let pass = none.diarize_file(audio.clone(), false, &status).await;
+        assert_eq!(pass.unwrap_err(), file);
+        assert_eq!(
+            none.embed_ready().unwrap_err(),
+            error(
+                "x_embeddings",
+                "diarizer_not_installed",
+                "the speaker helper is not installed; see diarization.helper"
+            )
+        );
+
+        std::fs::write(dir.join("Nemotron-3-Diarization.q8_0.gguf"), b"x").unwrap();
+        let bare = diarizer(&helper);
+        let print = format!(
+            "the voiceprint model is not installed; run `hark models pull {}`",
+            bare.config.diarization.voiceprint_model
+        );
+        let session = error(
+            "x_diarize_session",
+            "voiceprint_model_not_installed",
+            &print,
+        );
+        let embed = error("x_embeddings", "voiceprint_model_not_installed", &print);
+        assert_eq!(bare.open(true, &status).await.unwrap_err(), session);
+        assert_eq!(bare.file_ready(true).unwrap_err(), embed);
+        let pass = bare.diarize_file(audio, true, &status).await;
+        assert_eq!(pass.unwrap_err(), embed);
+        assert_eq!(bare.embed_ready().unwrap_err(), embed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

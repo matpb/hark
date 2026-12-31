@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use crate::models::{CatalogEntry, Registry};
 use crate::pipeline::{self, Segment, Span, Word};
 use crate::scheduler::{Backend, ChunkFailure, ChunkOut, ChunkTask, LoadReport};
 use crate::server::strip_paths;
+use crate::sys::lock;
 
 /// Free GPU memory needed before the helper is started.
 pub const MIN_FREE_MIB: u64 = 3112;
@@ -273,10 +274,6 @@ struct Shared {
     quitting: AtomicBool,
     /// Kept until the engine takes them or the audio is gone.
     faults: Mutex<Vec<RunFault>>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Shared {
@@ -1157,12 +1154,7 @@ fn absolute_pieces(
     segments
         .into_iter()
         .map(|mut s| {
-            s.start += offset;
-            s.end += offset;
-            for w in &mut s.words {
-                w.start += offset;
-                w.end += offset;
-            }
+            s.shift(offset);
             s
         })
         .collect()

@@ -397,10 +397,8 @@ fn run_models(config: Option<PathBuf>, command: ModelsCommand) -> anyhow::Result
 }
 
 fn run_jobs(config: Option<PathBuf>, command: JobsCommand) -> anyhow::Result<()> {
-    let path = config.unwrap_or_else(default_config_path);
-    let cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
-    let client = Client::new(&cfg);
-    let out = match command {
+    let client = Client::new(&load_config(config)?);
+    emit(match command {
         JobsCommand::Submit {
             file,
             model,
@@ -420,11 +418,7 @@ fn run_jobs(config: Option<PathBuf>, command: JobsCommand) -> anyhow::Result<()>
         JobsCommand::Get { id } => client.get(&id)?,
         JobsCommand::Result { id, format } => client.result(&id, format.as_deref())?,
         JobsCommand::Cancel { id } => client.cancel(&id)?,
-    };
-    print!("{out}");
-    if !out.ends_with('\n') {
-        println!();
-    }
+    });
     Ok(())
 }
 

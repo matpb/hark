@@ -552,14 +552,7 @@ impl Config {
     /// Address clients dial: `server.listen`, with a wildcard bind (0.0.0.0, [::]) replaced by loopback.
     pub fn client_addr(&self) -> String {
         match self.listen_addr() {
-            Ok(a) if a.ip().is_unspecified() => {
-                let ip: std::net::IpAddr = if a.is_ipv4() {
-                    std::net::Ipv4Addr::LOCALHOST.into()
-                } else {
-                    std::net::Ipv6Addr::LOCALHOST.into()
-                };
-                SocketAddr::new(ip, a.port()).to_string()
-            }
+            Ok(a) if a.ip().is_unspecified() => loopback_for_wildcard(a).to_string(),
             _ => self.server.listen.clone(),
         }
     }
@@ -572,6 +565,19 @@ impl Config {
             ))
         })
     }
+}
+
+/// `addr` as something to connect to: a wildcard bind (0.0.0.0, [::]) becomes loopback.
+pub(crate) fn loopback_for_wildcard(addr: SocketAddr) -> SocketAddr {
+    if !addr.ip().is_unspecified() {
+        return addr;
+    }
+    let ip: std::net::IpAddr = if addr.is_ipv4() {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        std::net::Ipv6Addr::LOCALHOST.into()
+    };
+    SocketAddr::new(ip, addr.port())
 }
 
 #[cfg(test)]

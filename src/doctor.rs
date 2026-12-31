@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{Config, Device, default_config_path, expand_tilde};
+use crate::config::{Config, Device, default_config_path, expand_tilde, loopback_for_wildcard};
 use crate::engine::{DevicePick, GpuInfo, enumerate_gpus, pick_device};
 use crate::models::{CATALOG, CatalogEntry, Family, Registry};
 
@@ -281,8 +281,8 @@ fn unit_state() -> Option<UnitState> {
 }
 
 #[cfg(target_os = "linux")]
-fn unit_state() -> Option<UnitState> {
-    let out = run(
+fn unit_show() -> Result<UnitState, String> {
+    run(
         "systemctl",
         &[
             "--user",
@@ -291,8 +291,12 @@ fn unit_state() -> Option<UnitState> {
             "--property=LoadState,UnitFileState,ActiveState,SubState,PrivateTmp",
         ],
     )
-    .ok()?;
-    Some(parse_unit_show(&out))
+    .map(|out| parse_unit_show(&out))
+}
+
+#[cfg(target_os = "linux")]
+fn unit_state() -> Option<UnitState> {
+    unit_show().ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -320,16 +324,8 @@ fn check_unit() -> Verdict {
 
 #[cfg(target_os = "linux")]
 fn check_unit() -> Verdict {
-    match run(
-        "systemctl",
-        &[
-            "--user",
-            "show",
-            "hark.service",
-            "--property=LoadState,UnitFileState,ActiveState,SubState,PrivateTmp",
-        ],
-    ) {
-        Ok(out) => unit_verdict(&parse_unit_show(&out)),
+    match unit_show() {
+        Ok(unit) => unit_verdict(&unit),
         Err(e) => Verdict::Warn(format!("cannot query the systemd user manager: {e}")),
     }
 }
@@ -339,17 +335,7 @@ fn dial(addr: std::net::SocketAddr) -> (ureq::Agent, std::net::SocketAddr) {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(3))
         .build();
-    let dial = if addr.ip().is_unspecified() {
-        let ip: std::net::IpAddr = if addr.is_ipv4() {
-            std::net::Ipv4Addr::LOCALHOST.into()
-        } else {
-            std::net::Ipv6Addr::LOCALHOST.into()
-        };
-        std::net::SocketAddr::new(ip, addr.port())
-    } else {
-        addr
-    };
-    (agent, dial)
+    (agent, loopback_for_wildcard(addr))
 }
 
 fn probe_port(addr: std::net::SocketAddr) -> PortState {

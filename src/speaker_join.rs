@@ -2,6 +2,8 @@
 //!
 //! Pure: the turns come from a diarizer, outside this module. Nothing here reads audio or storage.
 
+use serde::{Deserialize, Serialize};
+
 /// Largest gap between a word and a turn that still lets the turn claim the word.
 const EDGE_TOLERANCE_MS: i64 = 250;
 
@@ -13,7 +15,8 @@ pub struct JoinWord {
 }
 
 /// One stretch of speech by one speaker slot, in milliseconds of the track.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Also a turn of `diarization.json`, so the field names and order are part of that file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
     pub slot: u8,
     pub start_ms: i64,

@@ -8,14 +8,12 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::{
-    ApiError, AppState, Form, Format, ParsedRequest, engine_error, internal, parse_format_for,
-    parse_x_diarize, plain, read_form, refuse_embeddings, render_speakers, speaker_error,
-    validate_fields_for, validate_granularities,
+    ApiError, AppState, Form, Format, ParsedRequest, engine_error, internal, parse_format,
+    parse_x_diarize, read_form, refuse_embeddings, render, speaker_error, validate_fields,
+    validate_granularities,
 };
 use crate::format;
-use crate::jobs::{
-    self, JobError, JobOptions, Removed, Source, Status, StoredResult, new_job_id, valid_job_id,
-};
+use crate::jobs::{self, JobError, JobOptions, Removed, Source, Status, new_job_id, valid_job_id};
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
@@ -351,7 +349,7 @@ async fn submit_inner(state: &AppState, req: Request) -> Result<Value, ApiError>
     form.file = None;
     refuse_embeddings(&form)?;
     let x_diarize = parse_x_diarize(form.x_diarize.as_deref())?;
-    let parsed = validate_fields_for(form, true)?;
+    let parsed = validate_fields(form)?;
     let asked = if parsed.format == Format::DiarizedJson {
         Some("response_format")
     } else {
@@ -510,7 +508,7 @@ pub(super) async fn result(
     if granularities.is_empty() {
         granularities = rec.options.granularities.clone();
     }
-    let fmt = parse_format_for(raw_format.as_deref(), true)?;
+    let fmt = parse_format(raw_format.as_deref())?;
     let x_diarize = match raw_diarize.as_deref() {
         None => None,
         Some(v) => Some(parse_x_diarize(Some(v))?),
@@ -522,6 +520,8 @@ pub(super) async fn result(
     } else {
         "x_diarize"
     };
+    let t = stored.transcription();
+    let view = (fmt, stored.temperature, granularities.as_slice());
     if !rec.options.diarize {
         if by_format || x_diarize == Some(true) {
             return Err(ApiError::invalid(
@@ -530,10 +530,10 @@ pub(super) async fn result(
                 "this job was submitted without speakers; submit it with x_diarize=true",
             ));
         }
-        return Ok(render(&stored, fmt, &granularities));
+        return Ok(render(view, &t, stored.duration, None));
     }
     if !by_format && x_diarize == Some(false) {
-        return Ok(render(&stored, fmt, &granularities));
+        return Ok(render(view, &t, stored.duration, None));
     }
     let failed = |detail: &str| {
         ApiError::invalid(
@@ -557,36 +557,9 @@ pub(super) async fn result(
         .await
         .map_err(internal)?
         .map_err(|_| failed("the stored speaker turns are gone"))?
-        .join_turns();
-    let t = stored.transcription();
+        .turns;
     let spoken = format::attribute(&t, &turns);
-    Ok(render_speakers(
-        (fmt, stored.temperature, &granularities),
-        &t,
-        stored.duration,
-        spoken.as_ref(),
-    ))
-}
-
-fn render(stored: &StoredResult, fmt: Format, granularities: &[String]) -> Response {
-    let t = stored.transcription();
-    match fmt {
-        Format::Json | Format::DiarizedJson => Json(json!({
-            "text": t.text(),
-            "usage": {"type": "duration", "seconds": stored.duration},
-        }))
-        .into_response(),
-        Format::Text => plain(t.text()),
-        Format::Srt => plain(format::render_srt(&t.segments)),
-        Format::Vtt => plain(format::render_vtt(&t.segments)),
-        Format::VerboseJson => Json(format::verbose_json(
-            &t,
-            stored.duration,
-            stored.temperature,
-            granularities,
-        ))
-        .into_response(),
-    }
+    Ok(render(view, &t, stored.duration, Some(spoken.as_ref())))
 }
 
 #[cfg(test)]

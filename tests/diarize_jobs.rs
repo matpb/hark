@@ -1110,3 +1110,136 @@ async fn a_recorded_failure_is_not_retried_on_resume() {
     second.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_job_rendering_is_pinned_byte_for_byte_with_and_without_speakers() {
+    let turns = [
+        hark::speaker_join::Turn {
+            slot: 1,
+            start_ms: 0,
+            end_ms: 1000,
+        },
+        hark::speaker_join::Turn {
+            slot: 0,
+            start_ms: 1000,
+            end_ms: 4000,
+        },
+    ];
+    let spoken = hark::format::attribute(&canned(), &turns);
+    let both = ["word".to_string(), "segment".to_string()];
+    let verbose = |x: Value| serde_json::to_string(&x).unwrap();
+    let plain_json =
+        r#"{"text":"Hello there friend. How are you.","usage":{"seconds":4.0,"type":"duration"}}"#;
+    let plain_text = "Hello there friend. How are you.";
+    let plain_srt = "1\n00:00:00,000 --> 00:00:01,500\nHello there friend.\n\n2\n00:00:02,000 --> 00:00:03,500\nHow are you.\n\n";
+    let plain_vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHello there friend.\n\n00:00:02.000 --> 00:00:03.500\nHow are you.\n\n";
+    let plain_verbose = verbose(hark::format::verbose_json(&canned(), 4.0, 0.0, &both));
+
+    let speech = rig("pin", Opts::default());
+    let none = rig(
+        "pin-none",
+        Opts {
+            env: vec![("FAKE_NO_SPEECH", "1")],
+            ..Opts::default()
+        },
+    );
+    let mut ids = Vec::new();
+    for (r, fields) in [
+        (&speech, vec![M, ("x_diarize", "true")]),
+        (&speech, vec![M]),
+        (&none, vec![M, ("x_diarize", "true")]),
+    ] {
+        let id = submit_ok(r, &fields).await;
+        wait_job(r, &id, "succeeded").await;
+        ids.push(id);
+    }
+    let (with, without, silent) = ((&speech, &ids[0]), (&speech, &ids[1]), (&none, &ids[2]));
+
+    let mut cases: Vec<((&Rig, &String), &str, &str, String)> = Vec::new();
+    for (job, x_diarize) in [(without, ""), (with, "&x_diarize=false"), (silent, "")] {
+        cases.push((job, "json", x_diarize, plain_json.into()));
+        cases.push((job, "text", x_diarize, plain_text.into()));
+        cases.push((job, "srt", x_diarize, plain_srt.into()));
+        cases.push((job, "vtt", x_diarize, plain_vtt.into()));
+    }
+    cases.push((without, "verbose_json", "", plain_verbose.clone()));
+    cases.push((with, "verbose_json", "&x_diarize=false", plain_verbose));
+    cases.push((
+        with,
+        "json",
+        "",
+        r#"{"text":"A: Hello there\nB: friend. How are you.","usage":{"seconds":4.0,"type":"duration"}}"#.into(),
+    ));
+    cases.push((
+        with,
+        "text",
+        "",
+        "A: Hello there\nB: friend. How are you.".into(),
+    ));
+    cases.push((
+        with,
+        "srt",
+        "",
+        "1\n00:00:00,000 --> 00:00:01,000\nA: Hello there\n\n2\n00:00:01,000 --> 00:00:01,500\nB: friend.\n\n3\n00:00:02,000 --> 00:00:03,500\nB: How are you.\n\n".into(),
+    ));
+    cases.push((
+        with,
+        "vtt",
+        "",
+        "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v A>Hello there\n\n00:00:01.000 --> 00:00:01.500\n<v B>friend.\n\n00:00:02.000 --> 00:00:03.500\n<v B>How are you.\n\n".into(),
+    ));
+    cases.push((
+        with,
+        "verbose_json",
+        "",
+        verbose(hark::format::verbose_json_speakers(
+            &canned(),
+            4.0,
+            0.0,
+            &both,
+            spoken.as_ref(),
+        )),
+    ));
+    cases.push((with, "diarized_json", "", DIARIZED_JSON.into()));
+    cases.push((
+        silent,
+        "verbose_json",
+        "",
+        verbose(hark::format::verbose_json_speakers(
+            &canned(),
+            4.0,
+            0.0,
+            &both,
+            None,
+        )),
+    ));
+    cases.push((
+        silent,
+        "diarized_json",
+        "",
+        r#"{"task":"transcribe","duration":4.0,"text":"Hello there friend. How are you.","segments":[],"usage":{"type":"duration","seconds":4.0}}"#.into(),
+    ));
+    for ((r, id), format, extra, expected) in cases {
+        let granularities = if format == "verbose_json" {
+            "&timestamp_granularities[]=word&timestamp_granularities[]=segment"
+        } else {
+            ""
+        };
+        let query = format!("?response_format={format}{extra}{granularities}");
+        let resp = r
+            .app
+            .clone()
+            .oneshot(get(&format!("/hark/v1/jobs/{id}/result{query}")))
+            .await
+            .unwrap();
+        let kind = if format.ends_with("json") {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        assert_eq!(resp.status(), StatusCode::OK, "{query}");
+        assert_eq!(resp.headers()["content-type"], kind, "{query}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(std::str::from_utf8(&body).unwrap(), expected, "{query}");
+    }
+}

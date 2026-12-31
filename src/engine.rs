@@ -27,6 +27,7 @@ use crate::scheduler::{
     LoadReport, Scheduler, SchedulerConfig, StatusReport, rfc3339_utc,
 };
 use crate::server::strip_paths;
+use crate::sys::{lock, read_lock, write_lock};
 
 pub const MIN_SAMPLES: usize = MIN_CHUNK;
 
@@ -298,12 +299,7 @@ pub trait Transcriber: Send + Sync + 'static {
         let mut t = self.transcribe(&chunk.model, slice, &opts)?;
         let offset = chunk.span.start as f64 / f64::from(crate::audio::SAMPLE_RATE);
         for s in &mut t.segments {
-            s.start += offset;
-            s.end += offset;
-            for w in &mut s.words {
-                w.start += offset;
-                w.end += offset;
-            }
+            s.shift(offset);
         }
         Ok(ChunkOut {
             segments: t.segments,
@@ -657,12 +653,12 @@ impl<T> VadPool<T> {
     }
 
     fn take(&self) -> Option<T> {
-        self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop()
+        lock(&self.idle).pop()
     }
 
     /// Keeps `item` for reuse, or hands it back when `max_idle` are already idle.
     fn give(&self, item: T) -> Option<T> {
-        let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        let mut idle = lock(&self.idle);
         if idle.len() < self.max_idle {
             idle.push(item);
             None
@@ -737,11 +733,11 @@ static BACKEND_LOG: Mutex<(u64, std::collections::VecDeque<(u64, String)>)> =
 
 /// Position in the backend log; lines logged after it come back from `backend_log_since`.
 pub fn backend_log_marker() -> u64 {
-    BACKEND_LOG.lock().unwrap_or_else(|p| p.into_inner()).0
+    lock(&BACKEND_LOG).0
 }
 
 pub fn backend_log_since(marker: u64) -> Vec<String> {
-    let log = BACKEND_LOG.lock().unwrap_or_else(|p| p.into_inner());
+    let log = lock(&BACKEND_LOG);
     log.1
         .iter()
         .filter(|(n, _)| *n >= marker)
@@ -750,7 +746,7 @@ pub fn backend_log_since(marker: u64) -> Vec<String> {
 }
 
 fn push_backend_log(line: String) {
-    let mut log = BACKEND_LOG.lock().unwrap_or_else(|p| p.into_inner());
+    let mut log = lock(&BACKEND_LOG);
     let n = log.0;
     log.0 += 1;
     log.1.push_back((n, line));
@@ -858,11 +854,7 @@ impl WhisperBackend {
         if let DevicePick::Gpu { name, .. } = &self.pick
             && !self.shared.force_cpu.swap(true, Ordering::SeqCst)
         {
-            *self
-                .shared
-                .fell_back_from
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(name.clone());
+            *lock(&self.shared.fell_back_from) = Some(name.clone());
         }
     }
 
@@ -961,7 +953,7 @@ impl WhisperBackend {
     }
 
     fn drop_loaded(&self, old: Option<Arc<Loaded>>) {
-        let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = lock(&GGML_INIT);
         drop(old);
         self.release_if_empty();
     }
@@ -969,16 +961,8 @@ impl WhisperBackend {
     /// Releases the Vulkan devices when no model, active or parked, remains in either backend;
     /// the caller holds `GGML_INIT`.
     fn release_if_empty(&self) {
-        let none_active = self
-            .loaded
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_none();
-        let none_parked = self
-            .parked
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty();
+        let none_active = read_lock(&self.loaded).is_none();
+        let none_parked = lock(&self.parked).is_empty();
         let empty = none_active && none_parked;
         let other_holds = match self.role {
             Role::Primary => {
@@ -1000,48 +984,38 @@ impl WhisperBackend {
         task: &ChunkTask,
         abort: &AtomicBool,
     ) -> Result<ChunkOut, ChunkFailure> {
-        let mut guard = loaded.states[state]
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = lock(&loaded.states[state]);
         let Some(st) = guard.as_mut() else {
             return Err(ChunkFailure::StateLost("state was retired".into()));
         };
         let threads = decode_threads(self.cpu_threads, loaded.states.len(), loaded.on_gpu);
         // Compacted decodes run at offset 0; seek_cs still reports the original span start.
-        let decoded = if task.pieces.len() >= 2 {
-            let compacted = pipeline::compact(&task.audio, &task.pieces);
-            decode_chunk(
-                loaded,
-                st,
-                &compacted.audio,
-                0,
-                &task.opts,
-                task.language.as_deref(),
-                threads,
-                self.prompt_style,
-                abort,
-            )
-            .map(|mut out| {
-                out.segments = pipeline::remap_segments(out.segments, &compacted.map, 0.0);
+        let compacted =
+            (task.pieces.len() >= 2).then(|| pipeline::compact(&task.audio, &task.pieces));
+        let (audio, offset) = match &compacted {
+            Some(c) => (c.audio.as_slice(), 0),
+            None => (&task.audio[task.span.start..task.span.end], task.span.start),
+        };
+        let decoded = decode_chunk(
+            loaded,
+            st,
+            audio,
+            offset,
+            &task.opts,
+            task.language.as_deref(),
+            threads,
+            self.prompt_style,
+            abort,
+        )
+        .map(|mut out| {
+            if let Some(c) = &compacted {
+                out.segments = pipeline::remap_segments(out.segments, &c.map, 0.0);
                 for seg in &mut out.segments {
                     seg.seek_cs = (task.span.start / 160) as i64;
                 }
-                out
-            })
-        } else {
-            let audio = &task.audio[task.span.start..task.span.end];
-            decode_chunk(
-                loaded,
-                st,
-                audio,
-                task.span.start,
-                &task.opts,
-                task.language.as_deref(),
-                threads,
-                self.prompt_style,
-                abort,
-            )
-        };
+            }
+            out
+        });
         match decoded {
             Ok(out) => Ok(out),
             Err(DecodeFailure::Aborted) => Err(ChunkFailure::Aborted),
@@ -1073,7 +1047,7 @@ impl Backend for WhisperBackend {
     fn load(&self, model: &ModelRef, states: usize) -> Result<LoadReport, EngineError> {
         let started = Instant::now();
         let reused = {
-            let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
+            let mut parked = lock(&self.parked);
             parked
                 .iter()
                 .position(|p| p.loaded.id == model.id)
@@ -1091,11 +1065,11 @@ impl Backend for WhisperBackend {
                 vram_per_state_mib: loaded.vram_per_state_mib,
                 fell_back: None,
             };
-            *self.loaded.write().unwrap_or_else(|p| p.into_inner()) = Some(loaded);
+            *write_lock(&self.loaded) = Some(loaded);
             tracing::info!(model = model.id, ms = report.load_ms, "model reactivated");
             return Ok(report);
         }
-        let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = lock(&GGML_INIT);
         let retrying = self.retrying.swap(false, Ordering::SeqCst);
         let pick = if retrying {
             self.pick.clone()
@@ -1105,11 +1079,7 @@ impl Backend for WhisperBackend {
         // What a guest on a GPU needs and what is free; `None` for every other load.
         let room =
             (self.role == Role::Guest && matches!(pick, DevicePick::Gpu { .. })).then(|| {
-                let missing = if self.shared.primary_resident.load(Ordering::SeqCst) {
-                    0
-                } else {
-                    self.shared.primary_need_mib.load(Ordering::SeqCst)
-                };
+                let missing = self.shared.primary_missing_mib();
                 let state = state_need_mib(model.id);
                 let need = guest_need_mib(file_mib(&model.path), state, missing);
                 (need, Self::free_mib(&pick))
@@ -1134,11 +1104,7 @@ impl Backend for WhisperBackend {
             Ok(b) => {
                 if retrying && b.on_gpu {
                     self.shared.force_cpu.store(false, Ordering::SeqCst);
-                    *self
-                        .shared
-                        .fell_back_from
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
+                    *lock(&self.shared.fell_back_from) = None;
                 }
                 b
             }
@@ -1157,10 +1123,7 @@ impl Backend for WhisperBackend {
                     .build(model, states, &DevicePick::Cpu)
                     .map_err(|_| gpu_err)?;
                 self.fall_back();
-                self.parked
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clear();
+                lock(&self.parked).clear();
                 fell_back = Some(format!(
                     "GPU load of {} failed ({}); fell back to the CPU",
                     model.id,
@@ -1203,7 +1166,7 @@ impl Backend for WhisperBackend {
             ms = report.load_ms,
             "model loaded"
         );
-        *self.loaded.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(built));
+        *write_lock(&self.loaded) = Some(Arc::new(built));
         if self.role == Role::Primary {
             self.shared.primary_resident.store(true, Ordering::SeqCst);
         }
@@ -1219,62 +1182,41 @@ impl Backend for WhisperBackend {
     }
 
     fn unload(&self) {
-        let old = self
-            .loaded
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        let parked: Vec<ParkedModel> =
-            std::mem::take(&mut *self.parked.lock().unwrap_or_else(|p| p.into_inner()));
-        let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
+        let old = write_lock(&self.loaded).take();
+        let parked: Vec<ParkedModel> = std::mem::take(&mut *lock(&self.parked));
+        let _guard = lock(&GGML_INIT);
         drop(old);
         drop(parked);
         self.release_if_empty();
     }
 
     fn park(&self) {
-        let old = self
-            .loaded
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let old = write_lock(&self.loaded).take();
         if let Some(loaded) = old {
-            self.parked
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(ParkedModel { loaded });
+            lock(&self.parked).push(ParkedModel { loaded });
         }
     }
 
     fn evict(&self, id: &str) {
         let gone = {
-            let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
+            let mut parked = lock(&self.parked);
             parked
                 .iter()
                 .position(|p| p.loaded.id == id)
                 .map(|i| parked.remove(i))
         };
-        let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = lock(&GGML_INIT);
         drop(gone);
         self.release_if_empty();
     }
 
     fn drop_active(&self) {
-        let old = self
-            .loaded
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let old = write_lock(&self.loaded).take();
         self.drop_loaded(old);
     }
 
     fn device(&self) -> Option<DeviceStatus> {
-        let fell_back_from = self
-            .shared
-            .fell_back_from
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let fell_back_from = lock(&self.shared.fell_back_from).clone();
         Some(match self.current_pick() {
             DevicePick::Cpu => DeviceStatus {
                 fell_back_from,
@@ -1294,10 +1236,7 @@ impl Backend for WhisperBackend {
         task: &ChunkTask,
         abort: &AtomicBool,
     ) -> Result<ChunkOut, ChunkFailure> {
-        let loaded = self
-            .loaded
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        let loaded = read_lock(&self.loaded)
             .clone()
             .ok_or_else(|| ChunkFailure::Failed("no model loaded".into()))?;
         let out = self.decode_on(&loaded, state, task, abort);
@@ -1314,12 +1253,7 @@ impl Backend for WhisperBackend {
         if self.role != Role::Primary || self.warm_model != Some(model.id) {
             return;
         }
-        let Some(loaded) = self
-            .loaded
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        else {
+        let Some(loaded) = read_lock(&self.loaded).clone() else {
             return;
         };
         // A reactivated parked copy was warmed when it was built.
@@ -1455,7 +1389,7 @@ fn self_load(
             backend.revive();
             continue;
         }
-        let _turn = turn.lock().unwrap_or_else(|p| p.into_inner());
+        let _turn = lock(turn);
         if backend.waiting_for_memory() {
             // The backend records and logs the outcome of the start.
             let _ = sched.load_model(model);
@@ -1521,7 +1455,7 @@ fn helper_config(
         device_ordinal,
         timing: Timing::default(),
         free_mib: Box::new(move || {
-            let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
+            let _guard = lock(&GGML_INIT);
             index.and_then(device_free_mib)
         }),
         reserve_mib: Box::new(move || {
@@ -1539,7 +1473,6 @@ struct VadConfig {
     default: bool,
 }
 
-#[derive(Default)]
 struct DefaultModel {
     /// Warmed up after each load.
     id: Option<&'static str>,
@@ -1548,21 +1481,6 @@ struct DefaultModel {
 }
 
 impl WhisperEngine {
-    pub fn new(device: Device, cpu_threads: i32, sched_cfg: SchedulerConfig) -> WhisperEngine {
-        Self::build(
-            device,
-            cpu_threads,
-            EngineConfig::default().vocabulary_prompt,
-            sched_cfg,
-            BTreeMap::new(),
-            VadConfig {
-                path: None,
-                default: false,
-            },
-            DefaultModel::default(),
-        )
-    }
-
     fn build(
         device: Device,
         cpu_threads: i32,
@@ -1574,7 +1492,7 @@ impl WhisperEngine {
     ) -> WhisperEngine {
         whisper_rs::install_logging_hooks();
         let gpus = {
-            let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
+            let _guard = lock(&GGML_INIT);
             enumerate_gpus()
         };
         for g in &gpus {
@@ -1835,17 +1753,12 @@ impl<B: Backend> WhisperEngine<B> {
     }
 
     fn default_failure(&self) -> std::sync::MutexGuard<'_, Option<DefaultModelState>> {
-        self.default_load
-            .failed
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        lock(&self.default_load.failed)
     }
 
     /// Held by whatever loads or unloads the Cohere model.
     fn cohere_turn(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
-        self.helper
-            .as_ref()
-            .map(|h| h.turn.lock().unwrap_or_else(|p| p.into_inner()))
+        self.helper.as_ref().map(|h| lock(&h.turn))
     }
 
     /// Loads a Cohere model through `load`. The scheduler counts it loaded after its child is
@@ -1864,7 +1777,7 @@ impl<B: Backend> WhisperEngine<B> {
     }
 
     fn cohere_lock(&self) -> std::sync::MutexGuard<'_, CohereReport> {
-        self.cohere.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.cohere)
     }
 
     fn record_request(&self, id: &'static str, run_secs: f64, audio_secs: f64) {
@@ -1901,7 +1814,7 @@ impl<B: Backend> WhisperEngine<B> {
         let mut ctx = match self.vad.take() {
             Some(ctx) => ctx,
             None => {
-                let _guard = GGML_INIT.lock().unwrap_or_else(|p| p.into_inner());
+                let _guard = lock(&GGML_INIT);
                 let mut params = WhisperVadContextParams::new();
                 params.set_use_gpu(false);
                 // Silero's graph is tiny; extra threads spin on ggml barriers and stall concurrent requests.
@@ -1986,17 +1899,17 @@ fn merge_guests(report: &mut StatusReport, guests: StatusReport) {
 }
 
 /// Request language wins; otherwise detect per chunk until one yields text, then pin it.
-struct LanguagePin {
-    request: Option<String>,
-    pinned: Option<String>,
+pub(crate) struct LanguagePin {
+    pub(crate) request: Option<String>,
+    pub(crate) pinned: Option<String>,
 }
 
 impl LanguagePin {
-    fn for_chunk(&self) -> Option<String> {
+    pub(crate) fn for_chunk(&self) -> Option<String> {
         self.request.clone().or_else(|| self.pinned.clone())
     }
 
-    fn record(&mut self, out: &ChunkOut, used: &Option<String>) -> ChunkReport {
+    pub(crate) fn record(&mut self, out: &ChunkOut, used: &Option<String>) -> ChunkReport {
         let has_text = out.segments.iter().any(|s| !s.text.trim().is_empty());
         if self.request.is_none() && self.pinned.is_none() && has_text {
             self.pinned = out.detected.clone();

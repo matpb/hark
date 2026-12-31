@@ -1069,3 +1069,24 @@ fn a_restarted_job_resumes_at_its_first_unfinished_chunk() {
     );
     m2.stop();
 }
+
+#[test]
+fn an_old_diarization_file_loads_and_is_rewritten_with_the_same_bytes() {
+    let d = tmp("old-diarization");
+    let store = JobStore::open(&d.join("jobs")).unwrap();
+    let old = r#"{"duration":4.0,"turns":[{"slot":1,"start_ms":0,"end_ms":1000},{"slot":0,"start_ms":1000,"end_ms":4000}]}"#;
+    let file = store.job_dir("job_a").join("diarization.json");
+    std::fs::create_dir(store.job_dir("job_a")).unwrap();
+    std::fs::write(&file, old).unwrap();
+    let read = store.read_diarization("job_a").unwrap();
+    let turns: Vec<(u8, i64, i64)> = read
+        .turns
+        .iter()
+        .map(|t| (t.slot, t.start_ms, t.end_ms))
+        .collect();
+    assert_eq!(turns, [(1, 0, 1000), (0, 1000, 4000)]);
+    assert_eq!(read.duration, 4.0);
+    store.write_diarization("job_a", &read).unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), old);
+    let _ = std::fs::remove_dir_all(d);
+}

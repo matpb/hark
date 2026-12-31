@@ -16,10 +16,11 @@ use serde_json::{Value, json};
 use crate::audio::{self, DecodeLimits, SAMPLE_RATE};
 use crate::config::{Config, expand_tilde};
 use crate::diarize::{DiarError, Diarizer, SlotTurns};
-use crate::engine::{DecodeOptions, JobChunk, ModelRef, Transcriber};
+use crate::engine::{DecodeOptions, JobChunk, LanguagePin, ModelRef, Transcriber};
 use crate::models::Registry;
 use crate::pipeline::{self, Segment, Span, Transcription};
 use crate::scheduler::rfc3339_utc;
+use crate::sys::lock;
 
 /// Sanity cap on decoded job audio, in seconds (24 h); jobs have no sync limit.
 pub const JOB_MAX_AUDIO_SECS: u64 = 24 * 3600;
@@ -138,12 +139,7 @@ impl DiarStatus {
 }
 
 /// One turn of `diarization.json`, in milliseconds of the decoded audio.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredTurn {
-    pub slot: u8,
-    pub start_ms: i64,
-    pub end_ms: i64,
-}
+pub type StoredTurn = crate::speaker_join::Turn;
 
 /// The speaker turns of one job, written once when the pass succeeds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,27 +152,8 @@ impl StoredDiarization {
     fn from_slots(s: &crate::diarize::SlotTurns) -> StoredDiarization {
         StoredDiarization {
             duration: s.duration,
-            turns: s
-                .turns
-                .iter()
-                .map(|t| StoredTurn {
-                    slot: t.slot,
-                    start_ms: t.start_ms,
-                    end_ms: t.end_ms,
-                })
-                .collect(),
+            turns: s.turns.clone(),
         }
-    }
-
-    pub fn join_turns(&self) -> Vec<crate::speaker_join::Turn> {
-        self.turns
-            .iter()
-            .map(|t| crate::speaker_join::Turn {
-                slot: t.slot,
-                start_ms: t.start_ms,
-                end_ms: t.end_ms,
-            })
-            .collect()
     }
 
     fn speakers(&self) -> usize {
@@ -382,11 +359,7 @@ impl JobStore {
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match crate::sys::private_dir_builder().create(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
+        Self::private_dir(dir)?;
         let lock = crate::sys::private_file(
             OpenOptions::new()
                 .read(true)
@@ -681,15 +654,11 @@ impl JobManager {
 
     /// Hands the manager the shared diarizer and the runtime for its passes; call before `start`.
     pub fn set_diarizer(&self, diarizer: Arc<Diarizer>, rt: tokio::runtime::Handle) {
-        *self.diar.lock().unwrap_or_else(|p| p.into_inner()) = Some(DiarCtx { diarizer, rt });
+        *lock(&self.diar) = Some(DiarCtx { diarizer, rt });
     }
 
     pub fn diarizer(&self) -> Option<Arc<Diarizer>> {
-        self.diar
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|c| c.diarizer.clone())
+        lock(&self.diar).as_ref().map(|c| c.diarizer.clone())
     }
 
     /// The stored speaker turns of a job; an error when the pass has not succeeded.
@@ -698,7 +667,7 @@ impl JobManager {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.state)
     }
 
     fn recover(&self) {
@@ -739,7 +708,7 @@ impl JobManager {
 
     /// `start` with the expiry sweep every `every`.
     fn start_sweeping(self: &Arc<Self>, every: Duration) {
-        let Some(rx) = self.rx.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+        let Some(rx) = lock(&self.rx).take() else {
             return;
         };
         let me = self.clone();
@@ -747,7 +716,7 @@ impl JobManager {
             .name("hark-jobs".into())
             .spawn(move || me.runner(rx, every))
             .expect("spawn job runner");
-        *self.thread.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+        *lock(&self.thread) = Some(handle);
         let _ = self.wake.send(());
     }
 
@@ -762,7 +731,7 @@ impl JobManager {
 
     pub fn stop(&self) {
         self.begin_shutdown();
-        let handle = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let handle = lock(&self.thread).take();
         if let Some(h) = handle {
             let _ = h.join();
         }
@@ -1090,7 +1059,10 @@ impl JobManager {
         }
 
         let n = plan.len();
-        let mut pinned = rec.language.clone();
+        let mut lang = LanguagePin {
+            request: rec.options.language.clone(),
+            pinned: rec.language.clone(),
+        };
         let model = if n > 0 {
             let (entry, path) = self
                 .registry
@@ -1106,7 +1078,7 @@ impl JobManager {
                 return Err(Stop::Halted);
             }
             self.settle_diarization(id, &mut pass, false, cancel)?;
-            let used = rec.options.language.clone().or_else(|| pinned.clone());
+            let used = lang.for_chunk();
             let chunk = JobChunk {
                 job_id: id.to_string(),
                 index,
@@ -1126,21 +1098,18 @@ impl JobManager {
                 Err(crate::engine::EngineError::Cancelled) => return Err(Stop::Halted),
                 Err(e) => return Err(Stop::Failed(e.to_string())),
             };
-            let has_text = out.segments.iter().any(|s| !s.text.trim().is_empty());
-            if rec.options.language.is_none() && pinned.is_none() && has_text {
-                pinned = out.detected.clone();
-            }
+            let report = lang.record(&out, &used);
             let file = ChunkFile {
                 index,
                 span: *bounds,
-                language: used.or_else(|| out.detected.clone()),
+                language: report.language,
                 detected: out.detected,
                 segments: out.segments,
             };
             self.store
                 .write_chunk(id, &file)
                 .map_err(|e| fail("could not store a finished chunk", &e))?;
-            let pin = pinned.clone();
+            let pin = lang.pinned.clone();
             let progress = (index + 1) as f64 / n as f64;
             if !self.update_running(id, |r| {
                 r.progress = progress;
@@ -1151,7 +1120,7 @@ impl JobManager {
         }
 
         let result = self
-            .assemble(id, &rec, n, pinned, secs)
+            .assemble(id, &rec, n, lang.pinned, secs)
             .map_err(|e| fail("could not assemble the result", &e))?;
         self.store
             .write_result(id, &result)
@@ -1190,7 +1159,7 @@ impl JobManager {
         {
             return None;
         }
-        let ctx = self.diar.lock().unwrap_or_else(|p| p.into_inner());
+        let ctx = lock(&self.diar);
         let Some(ctx) = ctx.as_ref() else {
             drop(ctx);
             self.update_running(id, |r| {

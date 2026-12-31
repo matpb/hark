@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::audio::SAMPLE_RATE;
-use crate::pipeline::{self, MIN_CHUNK, Segment, Word};
+use crate::pipeline::{self, MIN_CHUNK, Segment, Word, normalized_word};
 
 /// Seconds kept after the last speech when decoding with x_vad=false.
 pub const TAIL_KEEP_SECS: f64 = 0.6;
@@ -90,14 +90,6 @@ pub fn drop_unvoiced(
         }
     }
     (kept, dropped)
-}
-
-/// Lowercased `word` with non-alphanumerics stripped.
-fn normalized_word(word: &str) -> String {
-    word.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 /// Lowercased words with non-alphanumerics stripped and empties removed.

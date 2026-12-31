@@ -517,7 +517,7 @@ fn a_burst_of_first_chunks_with_idle_states_is_admitted() {
     put(&mut core, "run", Lane::Batch, 0);
     core.dispatch();
     for _ in 0..3 {
-        core.submit_preload(model("m"), mpsc::channel().0);
+        core.submit_load(model("m"), LoadReason::Preload, mpsc::channel().0);
     }
     let (tx, _rx) = mpsc::channel();
     core.submit(req("later", Lane::Interactive, "m", 2, false), tx)
@@ -1878,4 +1878,51 @@ fn a_freed_device_is_recycled_without_another_request() {
     sched.backend().held.store(false, Ordering::SeqCst);
     until(|| active().is_some_and(|m| m.recycles == Some(1)), WAIT);
     assert_eq!(sched.backend().count("warm"), 2);
+}
+
+/// `(prep, evicted, states, gpu_retry, recycle)` of the one load among `actions`.
+fn reload_fields(actions: &[Action]) -> (LoadPrep, usize, usize, bool, bool) {
+    match actions {
+        [
+            Action::Load {
+                prep,
+                evict,
+                states,
+                gpu_retry,
+                recycle,
+                ..
+            },
+        ] => (*prep, evict.len(), *states, *gpu_retry, *recycle),
+        other => panic!("expected one load, got {other:?}"),
+    }
+}
+
+#[test]
+fn every_reload_of_the_active_model_purges_and_flags_only_its_own_cause() {
+    let mut core = ready_core(2, 16);
+    put(&mut core, "a", Lane::Interactive, 0);
+    core.dispatch();
+    core.on_finished(0, Err(ChunkFailure::DeviceFault("-100".into())), 0.0);
+    assert_eq!(
+        reload_fields(&core.dispatch()),
+        (LoadPrep::PurgeAll, 0, 2, false, false)
+    );
+
+    let mut core = ready_core(2, 16);
+    core.set_gpu_retry(Some(Duration::from_millis(1)));
+    core.mark_degraded();
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        reload_fields(&core.dispatch()),
+        (LoadPrep::PurgeAll, 0, 2, true, false)
+    );
+    assert!(core.retry_at.is_none());
+
+    let mut core = ready_core(2, 16);
+    core.set_recycle(1);
+    core.chunks_since_recycle = 1;
+    assert_eq!(
+        reload_fields(&core.dispatch()),
+        (LoadPrep::PurgeAll, 0, 2, false, true)
+    );
 }

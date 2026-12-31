@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Config, VocabularyProfile, expand_tilde, valid_profile_name};
+use crate::sys::{read_lock, write_lock};
 
 pub const DEFAULT_PROFILE: &str = "default";
 pub const NO_PROFILE: &str = "none";
@@ -87,10 +88,6 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn terms(&self, name: &str) -> Option<&[String]> {
         self.profiles.get(name).map(Vec::as_slice)
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.profiles.keys().map(String::as_str)
     }
 }
 
@@ -226,14 +223,11 @@ impl VocabularyStore {
 
     /// The current generation; a held snapshot never changes under the caller.
     pub fn snapshot(&self) -> Arc<Snapshot> {
-        self.current
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        read_lock(&self.current).clone()
     }
 
     fn swap(&self, snap: Snapshot) {
-        *self.current.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(snap);
+        *write_lock(&self.current) = Arc::new(snap);
     }
 
     /// `None` is `default`, `none` is no vocabulary, anything else must be a known profile.
@@ -253,7 +247,7 @@ impl VocabularyStore {
     }
 
     pub fn replace_tables(&self, tables: &BTreeMap<String, VocabularyProfile>) {
-        *self.tables.write().unwrap_or_else(|p| p.into_inner()) = tables.clone();
+        *write_lock(&self.tables) = tables.clone();
         self.swap(build_snapshot(tables));
     }
 
@@ -263,11 +257,7 @@ impl VocabularyStore {
         if snap.watched.iter().all(|(p, s)| stamp(p) == *s) {
             return false;
         }
-        let tables = self
-            .tables
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let tables = read_lock(&self.tables).clone();
         self.swap(build_snapshot(&tables));
         tracing::info!("vocabulary files changed; profiles reloaded");
         true

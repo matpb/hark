@@ -201,7 +201,7 @@ pub fn attribute(t: &Transcription, turns: &[Turn]) -> Option<Spoken> {
         letters.push(slot_letter(idx));
     }
     let mut flat = flat.into_iter().zip(letters);
-    let segments = shape
+    let mut segments: Vec<SpokenSegment> = shape
         .into_iter()
         .map(|(n, from_words)| SpokenSegment {
             words: flat
@@ -219,7 +219,6 @@ pub fn attribute(t: &Transcription, turns: &[Turn]) -> Option<Spoken> {
             text: String::new(),
         })
         .collect();
-    let mut segments: Vec<SpokenSegment> = segments;
     for (seg, src) in segments.iter_mut().zip(&t.segments) {
         seg.text = src.text.clone();
         if seg.from_words {

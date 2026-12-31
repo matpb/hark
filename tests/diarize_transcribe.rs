@@ -875,3 +875,151 @@ async fn jobs_accept_diarized_json_but_this_rig_hands_the_manager_no_diarizer() 
     assert_eq!(v["error"]["param"], "response_format");
     assert_eq!(v["error"]["code"], "diarizer_not_installed");
 }
+
+/// Status, content type, model header and raw body.
+async fn full(r: &Rig, fields: &[(&str, &str)]) -> (StatusCode, String, String, String) {
+    let resp = r
+        .app
+        .clone()
+        .oneshot(request(fields, &wav(4.0)))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let header = |name: &str| resp.headers()[name].to_str().unwrap().to_string();
+    let (kind, model) = (header("content-type"), header("x-hark-model"));
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        kind,
+        model,
+        String::from_utf8(bytes.to_vec()).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn every_rendering_is_pinned_byte_for_byte_with_and_without_speakers() {
+    let turns = [
+        hark::speaker_join::Turn {
+            slot: 1,
+            start_ms: 0,
+            end_ms: 1000,
+        },
+        hark::speaker_join::Turn {
+            slot: 0,
+            start_ms: 1000,
+            end_ms: 4000,
+        },
+    ];
+    let spoken = hark::format::attribute(&canned(), &turns);
+    let both = ["word".to_string(), "segment".to_string()];
+    let verbose = |x: Value| serde_json::to_string(&x).unwrap();
+    let plain_json =
+        r#"{"text":"Hello there friend. How are you.","usage":{"seconds":4.0,"type":"duration"}}"#;
+    let plain_text = "Hello there friend. How are you.";
+    let plain_srt = "1\n00:00:00,000 --> 00:00:01,500\nHello there friend.\n\n2\n00:00:02,000 --> 00:00:03,500\nHow are you.\n\n";
+    let plain_vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHello there friend.\n\n00:00:02.000 --> 00:00:03.500\nHow are you.\n\n";
+
+    let speech = rig("pin", Opts::default());
+    let none = rig(
+        "pin-none",
+        Opts {
+            env: vec![("FAKE_NO_SPEECH", "1")],
+            ..Opts::default()
+        },
+    );
+    let cases: [(&Rig, &str, &str, String); 17] = [
+        (&speech, "json", "false", plain_json.into()),
+        (&speech, "text", "false", plain_text.into()),
+        (&speech, "srt", "false", plain_srt.into()),
+        (&speech, "vtt", "false", plain_vtt.into()),
+        (
+            &speech,
+            "verbose_json",
+            "false",
+            verbose(hark::format::verbose_json(&canned(), 4.0, 0.0, &both)),
+        ),
+        (
+            &speech,
+            "json",
+            "true",
+            r#"{"text":"A: Hello there\nB: friend. How are you.","usage":{"seconds":4.0,"type":"duration"}}"#.into(),
+        ),
+        (&speech, "text", "true", "A: Hello there\nB: friend. How are you.".into()),
+        (
+            &speech,
+            "srt",
+            "true",
+            "1\n00:00:00,000 --> 00:00:01,000\nA: Hello there\n\n2\n00:00:01,000 --> 00:00:01,500\nB: friend.\n\n3\n00:00:02,000 --> 00:00:03,500\nB: How are you.\n\n".into(),
+        ),
+        (
+            &speech,
+            "vtt",
+            "true",
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v A>Hello there\n\n00:00:01.000 --> 00:00:01.500\n<v B>friend.\n\n00:00:02.000 --> 00:00:03.500\n<v B>How are you.\n\n".into(),
+        ),
+        (
+            &speech,
+            "verbose_json",
+            "true",
+            verbose(hark::format::verbose_json_speakers(
+                &canned(),
+                4.0,
+                0.0,
+                &both,
+                spoken.as_ref(),
+            )),
+        ),
+        (&speech, "diarized_json", "false", DIARIZED.into()),
+        (&none, "json", "true", plain_json.into()),
+        (&none, "text", "true", plain_text.into()),
+        (&none, "srt", "true", plain_srt.into()),
+        (&none, "vtt", "true", plain_vtt.into()),
+        (
+            &none,
+            "verbose_json",
+            "true",
+            verbose(hark::format::verbose_json_speakers(
+                &canned(),
+                4.0,
+                0.0,
+                &both,
+                None,
+            )),
+        ),
+        (
+            &none,
+            "diarized_json",
+            "false",
+            r#"{"task":"transcribe","duration":4.0,"text":"Hello there friend. How are you.","segments":[],"usage":{"type":"duration","seconds":4.0}}"#.into(),
+        ),
+    ];
+    for (r, format, x_diarize, expected) in cases {
+        let mut fields = vec![M, ("response_format", format), ("x_diarize", x_diarize)];
+        if format == "verbose_json" {
+            fields.push(("timestamp_granularities[]", "word"));
+            fields.push(("timestamp_granularities[]", "segment"));
+        }
+        let kind = if format.ends_with("json") {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        let (st, got_kind, model, body) = full(r, &fields).await;
+        let case = format!("{format} x_diarize={x_diarize}");
+        assert_eq!(st, StatusCode::OK, "{case}: {body}");
+        assert_eq!(
+            (got_kind.as_str(), model.as_str()),
+            (kind, "base"),
+            "{case}"
+        );
+        assert_eq!(body, expected, "{case}");
+    }
+}
+
+const DIARIZED: &str = concat!(
+    r#"{"task":"transcribe","duration":4.0,"text":"Hello there friend. How are you.","segments":["#,
+    r#"{"type":"transcript.text.segment","id":"seg_001","start":0.0,"end":1.0,"text":"Hello there","speaker":"A"},"#,
+    r#"{"type":"transcript.text.segment","id":"seg_002","start":1.0,"end":1.5,"text":"friend.","speaker":"B"},"#,
+    r#"{"type":"transcript.text.segment","id":"seg_003","start":2.0,"end":3.5,"text":"How are you.","speaker":"B"}],"#,
+    r#""usage":{"type":"duration","seconds":4.0}}"#
+);

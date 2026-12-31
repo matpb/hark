@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::engine::{DecodeOptions, EngineError, ModelRef};
 use crate::pipeline::{Segment, Span};
+use crate::sys::lock;
 
 /// Rolling window for the per-model realtime factor.
 const RTF_WINDOW: usize = 50;
@@ -232,17 +233,8 @@ enum Slot {
     Retired,
 }
 
-struct Ready {
-    model: ModelRef,
-    load_ms: u64,
-    vram_per_state_mib: Option<u64>,
-    states: usize,
-    reason: LoadReason,
-    last_used: Instant,
-}
-
-/// A model kept resident but inactive so a switch back to it is instant.
-struct Parked {
+/// A loaded model: the active one, or a parked one kept so that a switch back to it is instant.
+struct Resident {
     model: ModelRef,
     load_ms: u64,
     vram_per_state_mib: Option<u64>,
@@ -271,7 +263,7 @@ enum ModelState {
     None,
     Loading,
     Unloading,
-    Ready(Ready),
+    Ready(Resident),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,7 +419,7 @@ pub struct Core {
     generation: u64,
     pending_unload: bool,
     unload_token: u64,
-    parked: Vec<Parked>,
+    parked: Vec<Resident>,
     max_loaded: usize,
     idle: Option<Duration>,
     idle_unloaded: Vec<&'static str>,
@@ -665,10 +657,6 @@ impl Core {
         });
     }
 
-    pub fn submit_preload(&mut self, model: ModelRef, reply: Sender<Reply>) {
-        self.submit_load(model, LoadReason::Preload, reply);
-    }
-
     /// Queues an unload of `id` for once its states are idle; the reply says whether it was resident.
     pub fn submit_unload(&mut self, id: String, reply: Sender<Result<bool, EngineError>>) {
         self.unload_reqs.push(AdminUnload { id, reply });
@@ -773,23 +761,35 @@ impl Core {
         if !due || !quiet || !matches!(self.model, ModelState::Ready(_)) {
             return;
         }
+        self.retry_at = None;
+        if let Some(model) = self.reload_active(LoadReason::GpuRetry, actions) {
+            tracing::info!(model, "trying the GPU again");
+        }
+    }
+
+    /// Purges every resident model and loads the ready one again; returns its id.
+    fn reload_active(
+        &mut self,
+        reason: LoadReason,
+        actions: &mut Vec<Action>,
+    ) -> Option<&'static str> {
         let ModelState::Ready(r) = std::mem::replace(&mut self.model, ModelState::Loading) else {
-            return;
+            return None;
         };
+        let id = r.model.id;
         self.slots.clear();
         self.parked.clear();
-        self.retry_at = None;
-        self.loading_reason = LoadReason::GpuRetry;
-        tracing::info!(model = r.model.id, "trying the GPU again");
+        self.loading_reason = reason;
         actions.push(Action::Load {
             model: r.model,
             states: self.want_states,
             prep: LoadPrep::PurgeAll,
             evict: Vec::new(),
             generation: self.generation,
-            gpu_retry: true,
-            recycle: false,
+            gpu_retry: reason == LoadReason::GpuRetry,
+            recycle: reason == LoadReason::Recycle,
         });
+        Some(id)
     }
 
     /// Frees parked models, and the active one, that sat unused for the idle limit.
@@ -884,26 +884,13 @@ impl Core {
             self.draining = hard;
             return;
         }
-        let ModelState::Ready(r) = std::mem::replace(&mut self.model, ModelState::Loading) else {
-            return;
-        };
-        self.slots.clear();
-        self.parked.clear();
-        self.loading_reason = LoadReason::Recycle;
-        tracing::info!(
-            model = r.model.id,
-            chunks = self.chunks_since_recycle,
-            "recycling the GPU device"
-        );
-        actions.push(Action::Load {
-            model: r.model,
-            states: self.want_states,
-            prep: LoadPrep::PurgeAll,
-            evict: Vec::new(),
-            generation: self.generation,
-            gpu_retry: false,
-            recycle: true,
-        });
+        if let Some(model) = self.reload_active(LoadReason::Recycle, actions) {
+            tracing::info!(
+                model,
+                chunks = self.chunks_since_recycle,
+                "recycling the GPU device"
+            );
+        }
     }
 
     /// After a device fault, once no chunk is running, reloads the model on the CPU.
@@ -922,22 +909,8 @@ impl Core {
         if self.running_count() > 0 {
             return;
         }
-        let ModelState::Ready(r) = std::mem::replace(&mut self.model, ModelState::Loading) else {
-            return;
-        };
-        self.slots.clear();
-        self.parked.clear();
         self.reload_pending = false;
-        self.loading_reason = LoadReason::DeviceFallback;
-        actions.push(Action::Load {
-            model: r.model,
-            states: self.want_states,
-            prep: LoadPrep::PurgeAll,
-            evict: Vec::new(),
-            generation: self.generation,
-            gpu_retry: false,
-            recycle: false,
-        });
+        self.reload_active(LoadReason::DeviceFallback, actions);
     }
 
     fn touch_active(&mut self, now: Instant) {
@@ -1076,16 +1049,7 @@ impl Core {
                 LoadPrep::Keep
             };
             let mut resident = std::mem::take(&mut self.parked);
-            if let Some(r) = prev {
-                resident.push(Parked {
-                    model: r.model,
-                    load_ms: r.load_ms,
-                    vram_per_state_mib: r.vram_per_state_mib,
-                    states: r.states,
-                    reason: r.reason,
-                    last_used: r.last_used,
-                });
-            }
+            resident.extend(prev);
             resident.retain(|p| p.model.id != model.id);
             let mut evict = Vec::new();
             while resident.len() + 1 > self.max_loaded {
@@ -1374,7 +1338,7 @@ impl Core {
                 } else if self.degraded {
                     self.retry_at = self.retry_deadline();
                 }
-                self.model = ModelState::Ready(Ready {
+                self.model = ModelState::Ready(Resident {
                     model,
                     load_ms: report.load_ms,
                     vram_per_state_mib: report.vram_per_state_mib,
@@ -1539,7 +1503,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 impl<B> Shared<B> {
     /// Runs `job` on the thread for `state`, respawning it once if it is gone.
     fn run_on_state_thread(&self, state: usize, mut job: Job) -> std::io::Result<()> {
-        let mut workers = self.workers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut workers = lock(&self.workers);
         if workers.len() <= state {
             workers.resize_with(state + 1, || None);
         }
@@ -1568,7 +1532,7 @@ impl<B> Shared<B> {
     }
 
     fn core(&self) -> MutexGuard<'_, Core> {
-        self.core.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.core)
     }
 }
 
@@ -1625,12 +1589,7 @@ impl<B: Backend> Scheduler<B> {
     }
 
     fn is_deleting(&self, id: &str) -> bool {
-        self.shared
-            .deleting
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .any(|d| d == id)
+        lock(&self.shared.deleting).iter().any(|d| d == id)
     }
 
     /// The core to queue on unless `id` is being deleted, checked under its lock.
@@ -1646,11 +1605,7 @@ impl<B: Backend> Scheduler<B> {
     /// While `on`, new requests for `id` get `ModelBusy` and the ones already queued fail the same way.
     pub fn set_deleting(&self, id: &str, on: bool) {
         {
-            let mut list = self
-                .shared
-                .deleting
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut list = lock(&self.shared.deleting);
             list.retain(|d| d != id);
             if on {
                 list.push(id.to_string());
@@ -1783,7 +1738,7 @@ impl<B: Backend> Scheduler<B> {
     #[cfg(test)]
     pub(crate) fn stop_dispatcher(&self) {
         let _ = self.tx.send(Event::Shutdown);
-        let handle = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let handle = lock(&self.thread).take();
         if let Some(h) = handle {
             let _ = h.join();
         }
@@ -1793,7 +1748,7 @@ impl<B: Backend> Scheduler<B> {
 impl<B: Backend> Drop for Scheduler<B> {
     fn drop(&mut self) {
         let _ = self.tx.send(Event::Shutdown);
-        let handle = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let handle = lock(&self.thread).take();
         if let Some(h) = handle {
             let _ = h.join();
         }

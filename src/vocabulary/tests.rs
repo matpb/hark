@@ -61,7 +61,7 @@ fn default_none_named_and_unknown_profiles_resolve() {
 fn builtin_default_exists_without_config_and_uses_the_wspr_path() {
     let store = VocabularyStore::new(&BTreeMap::new());
     let snap = store.snapshot();
-    assert_eq!(snap.names().collect::<Vec<_>>(), vec!["default"]);
+    assert_eq!(snap.profiles.keys().collect::<Vec<_>>(), ["default"]);
     assert!(
         snap.watched
             .iter()

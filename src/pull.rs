@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::models::CatalogEntry;
+use crate::sys::{lock, recover};
 
 const MAX_REDIRECTS: usize = 5;
 /// Slowest rate a pull may average before it is aborted.
@@ -164,12 +165,6 @@ impl Fetch for HfFetch {
                         length,
                     });
                 }
-                Err(ureq::Error::Status(code, resp)) if (300..400).contains(&code) => {
-                    let loc = resp.header("location").ok_or_else(|| {
-                        PullError::Network("redirect without a Location header".into())
-                    })?;
-                    current = resolve_location(&current, loc);
-                }
                 Err(ureq::Error::Status(code, _)) => {
                     return Err(PullError::Network(format!("download failed: HTTP {code}")));
                 }
@@ -318,7 +313,7 @@ impl Pulls {
         work: impl FnOnce() -> Result<PullOutcome, PullError>,
     ) -> (Result<PullOutcome, PullError>, bool) {
         let (cell, leader) = {
-            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            let mut map = lock(&self.inflight);
             match map.get(key) {
                 Some(c) => (c.clone(), false),
                 None => {
@@ -334,17 +329,14 @@ impl Pulls {
         if leader {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                 .unwrap_or_else(|_| Err(PullError::Io("the download thread panicked".into())));
-            self.inflight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(key);
-            *cell.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
+            lock(&self.inflight).remove(key);
+            *lock(&cell.done) = Some(result.clone());
             cell.cv.notify_all();
             return (result, true);
         }
-        let mut guard = cell.done.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = lock(&cell.done);
         while guard.is_none() {
-            guard = cell.cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+            guard = recover(cell.cv.wait(guard));
         }
         (guard.clone().expect("set before notify"), false)
     }

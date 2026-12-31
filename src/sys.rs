@@ -1,8 +1,29 @@
 //! OS seams: private file modes, advisory locks, directory fsync, free space, heap trim.
+//! Also the lock helpers that recover from poison.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::sync::{
+    LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
+
+/// The guard in `result`, poisoned or not: one panic must not break every later user of the lock.
+pub(crate) fn recover<G>(result: LockResult<G>) -> G {
+    result.unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    recover(mutex.lock())
+}
+
+pub(crate) fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    recover(lock.read())
+}
+
+pub(crate) fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    recover(lock.write())
+}
 
 /// Owner-only (0600) on unix; the default elsewhere.
 pub fn private_file(opts: &mut OpenOptions) -> &mut OpenOptions {

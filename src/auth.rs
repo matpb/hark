@@ -142,11 +142,6 @@ fn open_checked(path: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-/// A regular file, owned by the running user, with no group or other access (0600 or 0400).
-pub fn check_key_file(path: &Path) -> Result<(), String> {
-    open_checked(path).map(drop)
-}
-
 /// `Ok(None)` when no key file is configured.
 pub fn load_key(api_key_file: &str) -> Result<Option<ApiKey>, String> {
     if api_key_file.is_empty() {
@@ -201,12 +196,12 @@ mod tests {
     #[test]
     fn key_file_must_be_0600_or_stricter() {
         let ok = file_with_mode("ok", 0o600, "abc\n");
-        assert!(check_key_file(&ok).is_ok());
+        assert!(open_checked(&ok).is_ok());
         let strict = file_with_mode("ro", 0o400, "abc\n");
-        assert!(check_key_file(&strict).is_ok());
+        assert!(open_checked(&strict).is_ok());
         for mode in [0o644, 0o640, 0o604, 0o660, 0o700, 0o777] {
             let p = file_with_mode(&format!("m{mode:o}"), mode, "abc");
-            let e = check_key_file(&p).unwrap_err();
+            let e = open_checked(&p).unwrap_err();
             assert!(e.contains("0600"), "{mode:o}: {e}");
             std::fs::remove_file(p).ok();
         }
@@ -220,7 +215,7 @@ mod tests {
         let link = std::env::temp_dir().join(format!("hark-key-{}-link", std::process::id()));
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let e = check_key_file(&link).unwrap_err();
+        let e = open_checked(&link).unwrap_err();
         assert!(e.contains("symbolic link"), "{e}");
         let e = load_key(link.to_str().unwrap()).unwrap_err();
         assert!(e.contains("symbolic link"), "{e}");
@@ -266,8 +261,8 @@ mod tests {
 
     #[test]
     fn key_file_must_be_a_regular_existing_nonempty_file() {
-        assert!(check_key_file(Path::new("/nonexistent/hark.key")).is_err());
-        assert!(check_key_file(&std::env::temp_dir()).is_err());
+        assert!(open_checked(Path::new("/nonexistent/hark.key")).is_err());
+        assert!(open_checked(&std::env::temp_dir()).is_err());
         let empty = file_with_mode("empty", 0o600, "  \n");
         let e = load_key(empty.to_str().unwrap()).unwrap_err();
         assert!(e.contains("empty"), "{e}");

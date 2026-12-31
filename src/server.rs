@@ -577,7 +577,7 @@ fn validate(mut form: Form) -> Result<ParsedRequest, ApiError> {
     let x_diarize = parse_x_diarize(form.x_diarize.as_deref())?;
     let mut req = ParsedRequest {
         audio,
-        ..validate_fields_for(form, true)?
+        ..validate_fields(form)?
     };
     req.speakers = if req.format == Format::DiarizedJson {
         Some("response_format")
@@ -587,9 +587,9 @@ fn validate(mut form: Form) -> Result<ParsedRequest, ApiError> {
     Ok(req)
 }
 
-fn parse_format_for(raw: Option<&str>, diarized: bool) -> Result<Format, ApiError> {
+fn parse_format(raw: Option<&str>) -> Result<Format, ApiError> {
     Ok(match raw.map(str::trim) {
-        Some("diarized_json") if diarized => Format::DiarizedJson,
+        Some("diarized_json") => Format::DiarizedJson,
         None | Some("") | Some("json") => Format::Json,
         Some("text") => Format::Text,
         Some("srt") => Format::Srt,
@@ -599,13 +599,9 @@ fn parse_format_for(raw: Option<&str>, diarized: bool) -> Result<Format, ApiErro
             return Err(ApiError::invalid(
                 "response_format",
                 "invalid_value",
-                if diarized {
-                    format!(
-                        "`{other}` is not one of json, text, srt, verbose_json, vtt, diarized_json"
-                    )
-                } else {
-                    format!("`{other}` is not one of json, text, srt, verbose_json, vtt")
-                },
+                format!(
+                    "`{other}` is not one of json, text, srt, verbose_json, vtt, diarized_json"
+                ),
             ));
         }
     })
@@ -638,8 +634,8 @@ fn validate_granularities(granularities: &[String], format: Format) -> Result<()
     Ok(())
 }
 
-/// Every field check except the file (`audio` comes back empty); `diarized` admits `diarized_json`.
-fn validate_fields_for(form: Form, diarized: bool) -> Result<ParsedRequest, ApiError> {
+/// Every field check except the file (`audio` comes back empty).
+fn validate_fields(form: Form) -> Result<ParsedRequest, ApiError> {
     let model = form.model.filter(|m| !m.is_empty()).ok_or_else(|| {
         ApiError::invalid(
             "model",
@@ -666,7 +662,7 @@ fn validate_fields_for(form: Form, diarized: bool) -> Result<ParsedRequest, ApiE
             "prompt is too long",
         ));
     }
-    let format = parse_format_for(form.response_format.as_deref(), diarized)?;
+    let format = parse_format(form.response_format.as_deref())?;
     let temperature = match form.temperature.as_deref().map(str::trim) {
         None | Some("") => 0.0,
         Some(t) => t
@@ -1112,72 +1108,60 @@ async fn transcribe(
         tracing::debug!(request_id = %id, text = %result.text(), "transcript");
     }
 
-    let mut response = if req.speakers.is_some() {
-        let spoken = format::attribute(&result, &turns);
-        render_speakers(
-            (req.format, req.opts.temperature, &req.granularities),
-            &result,
-            secs,
-            spoken.as_ref(),
-        )
-    } else {
-        match req.format {
-            Format::Json | Format::DiarizedJson => Json(json!({
-                "text": result.text(),
-                "usage": {"type": "duration", "seconds": secs},
-            }))
-            .into_response(),
-            Format::Text => plain(result.text()),
-            Format::Srt => plain(format::render_srt(&result.segments)),
-            Format::Vtt => plain(format::render_vtt(&result.segments)),
-            Format::VerboseJson => Json(format::verbose_json(
-                &result,
-                secs,
-                req.opts.temperature,
-                &req.granularities,
-            ))
-            .into_response(),
-        }
-    };
+    let spoken = req.speakers.map(|_| format::attribute(&result, &turns));
+    let mut response = render(
+        (req.format, req.opts.temperature, &req.granularities),
+        &result,
+        secs,
+        spoken.as_ref().map(Option::as_ref),
+    );
     response
         .headers_mut()
         .insert("x-hark-model", HeaderValue::from_static(entry.id));
     Ok(response)
 }
 
-/// The response of a request that asked for speakers; `spoken` is `None` for "no speech".
-fn render_speakers(
+/// A transcription response. `speakers` is `None` when none were asked for and `Some(None)` for "no speech";
+/// `diarized_json` always asks for them.
+fn render(
     (format, temperature, granularities): (Format, f32, &[String]),
     result: &Transcription,
     secs: f64,
-    spoken: Option<&Spoken>,
+    speakers: Option<Option<&Spoken>>,
 ) -> Response {
-    match (format, spoken) {
-        (Format::DiarizedJson, s) => Json(format::diarized_json(result, secs, s)).into_response(),
-        (Format::VerboseJson, s) => Json(format::verbose_json_speakers(
+    let spoken = speakers.flatten();
+    let text = || spoken.map_or_else(|| result.text(), format::render_text_speakers);
+    match format {
+        Format::DiarizedJson => Json(format::diarized_json(result, secs, spoken)).into_response(),
+        Format::VerboseJson if speakers.is_some() => Json(format::verbose_json_speakers(
             result,
             secs,
             temperature,
             granularities,
-            s,
+            spoken,
         ))
         .into_response(),
-        (Format::Json, Some(s)) => Json(json!({
-            "text": format::render_text_speakers(s),
+        Format::VerboseJson => Json(format::verbose_json(
+            result,
+            secs,
+            temperature,
+            granularities,
+        ))
+        .into_response(),
+        Format::Json => Json(json!({
+            "text": text(),
             "usage": {"type": "duration", "seconds": secs},
         }))
         .into_response(),
-        (Format::Json, None) => Json(json!({
-            "text": result.text(),
-            "usage": {"type": "duration", "seconds": secs},
-        }))
-        .into_response(),
-        (Format::Text, Some(s)) => plain(format::render_text_speakers(s)),
-        (Format::Text, None) => plain(result.text()),
-        (Format::Srt, Some(s)) => plain(format::render_srt_speakers(s)),
-        (Format::Srt, None) => plain(format::render_srt(&result.segments)),
-        (Format::Vtt, Some(s)) => plain(format::render_vtt_speakers(s)),
-        (Format::Vtt, None) => plain(format::render_vtt(&result.segments)),
+        Format::Text => plain(text()),
+        Format::Srt => plain(spoken.map_or_else(
+            || format::render_srt(&result.segments),
+            format::render_srt_speakers,
+        )),
+        Format::Vtt => plain(spoken.map_or_else(
+            || format::render_vtt(&result.segments),
+            format::render_vtt_speakers,
+        )),
     }
 }
 

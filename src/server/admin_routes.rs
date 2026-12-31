@@ -13,6 +13,7 @@ use super::{ApiError, AppState, engine_error, internal};
 use crate::engine::ModelRef;
 use crate::models::{CATALOG, DeleteOutcome, ModelError, ModelKind};
 use crate::pull::{self, HfFetch, PullError, PullOutcome, PullSpec};
+use crate::sys::lock;
 
 pub(super) const MAX_BODY: usize = 16 * 1024;
 
@@ -24,12 +25,7 @@ pub(super) struct ModelLocks {
 
 impl ModelLocks {
     fn entry(&self, id: &str) -> Arc<tokio::sync::RwLock<()>> {
-        self.map
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(id.to_string())
-            .or_default()
-            .clone()
+        lock(&self.map).entry(id.to_string()).or_default().clone()
     }
 
     pub(super) async fn shared(&self, id: &str) -> tokio::sync::OwnedRwLockReadGuard<()> {

@@ -38,6 +38,18 @@ pub struct Segment {
     pub words: Vec<Word>,
 }
 
+impl Segment {
+    /// Moves the segment and its words `secs` later.
+    pub(crate) fn shift(&mut self, secs: f64) {
+        self.start += secs;
+        self.end += secs;
+        for w in &mut self.words {
+            w.start += secs;
+            w.end += secs;
+        }
+    }
+}
+
 /// What one chunk was decoded with; `pinned` is true when the language came from an earlier chunk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChunkReport {
@@ -734,7 +746,8 @@ pub struct RepetitionReport {
     pub end: f64,
 }
 
-fn repeat_key(word: &str) -> String {
+/// Lowercased `word` with non-alphanumerics stripped.
+pub(crate) fn normalized_word(word: &str) -> String {
     word.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -783,7 +796,7 @@ pub fn guard_repetitions(segments: Vec<Segment>) -> (Vec<Segment>, Vec<Repetitio
             flat.push((idx, w));
         }
     }
-    let keys: Vec<String> = flat.iter().map(|(_, w)| repeat_key(w)).collect();
+    let keys: Vec<String> = flat.iter().map(|(_, w)| normalized_word(w)).collect();
     let runs = detect_repeat_runs(&keys);
     if runs.is_empty() {
         return (segments, Vec::new());
@@ -906,25 +919,17 @@ pub fn with_words(seg: Segment, words: Vec<Word>) -> Segment {
 /// Longest junction overlap `junction_overlap` looks for.
 const JUNCTION_MAX_WORDS: usize = 6;
 
-fn normalized(w: &Word) -> String {
-    w.word
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 /// Words at the end of `kept` repeated at the start of `next`, compared lowercase with
 /// non-alphanumerics stripped; the longest match up to 6 words, 0 when none.
 pub fn junction_overlap(kept: &[Word], next: &[Word]) -> usize {
     let tail: Vec<String> = kept[kept.len().saturating_sub(JUNCTION_MAX_WORDS)..]
         .iter()
-        .map(normalized)
+        .map(|w| normalized_word(&w.word))
         .collect();
     let head: Vec<String> = next
         .iter()
         .take(JUNCTION_MAX_WORDS)
-        .map(normalized)
+        .map(|w| normalized_word(&w.word))
         .collect();
     (1..=tail.len().min(head.len()))
         .rev()
